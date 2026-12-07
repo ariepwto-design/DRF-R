@@ -1,0 +1,1506 @@
+---
+title: "DRF-R: double random forest for regression — complete reproducible pipeline"
+author: "Arie Purwanto"
+date: "`r format(Sys.time(), '%d %B %Y, %H:%M')`"
+params:
+  full_simulation: false
+  full_benchmark: false
+  cores: 20
+  data_dir: "data/CTR23"
+  out_dir: "output"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    number_sections: true
+    code_folding: show
+    theme: cosmo
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(comment = "##", fig.align = "center", fig.width = 7.2, fig.height = 3,
+                      dev.args = list(pointsize = 9), message = FALSE, warning = TRUE)
+options(width = 120)
+```
+
+<div style="border:1px solid #2c7be5; border-radius:6px; padding:12px 16px; background:#f3f8ff; margin-bottom:16px;">
+**What this document does.** It runs the whole DRF-R study from the source code in this repository, on the
+R server itself: compiling the C code, verifying the implementation (Table 2 of the article), the Monte Carlo
+simulation (Tables 3–9, A1, A2; Figures 1–3, S1, S2), and the benchmark on 35 OpenML-CTR23 datasets
+(Table 10, Figure 4). Every table and figure is computed in this document; nothing is typed by hand.
+
+**Heavy parts.** The full simulation (5,400 tasks) and the full benchmark (875 tasks) take many hours. By default
+they are *not* re-run: one replication and one cross-validation fold are run live so that every step is visible,
+and the remaining results are read from `results/`. Set `full_simulation: true` or `full_benchmark: true` to
+re-run them from scratch (see Section 1.2).
+
+**How to run.** RStudio Server: open this file, then **Knit → Knit to HTML** (about 10–15 minutes).
+Terminal: see Section 1.2. The HTML report is written next to this file; tables (CSV) and figures (PNG, 300 dpi)
+are written to `output/`.
+</div>
+
+# Setup
+
+## Repository layout
+
+| Path | Content |
+|:--|:--|
+| `src/*.c, *.f, rf.h` | C/Fortran code of DRF-R: `regrf_drf.c` and `regTree_drf.c` are the changed regression files; the others are from Han et al. (2020) |
+| `src/han_original/` | `regrf.c`, `regTree.c` of Han et al. (2020), unchanged (verification Stage 1) |
+| `src/legacy/regTree_drf_fixed.c` | DRF-R before $\tau$ became a parameter, threshold fixed at $0.1n$ (verification Stage 3) |
+| `R/drf_r.R` | R interface: `drf_build()`, `drf_load()`, `drf_set_tau()`, `drf()`, `DRF.default()` |
+| `results/simulation/` | Per-replication results of the full simulation run on the server |
+| `results/benchmark/` | Per-fold results of the full benchmark run on the server |
+| `benchmark/download_CTR23.R` | Downloads the 35 CTR23 datasets (needs internet) |
+| `original_scripts/` | The scripts and outputs exactly as run on the server (comments in Indonesian), kept for provenance |
+
+## Running from the terminal
+
+The same document can be rendered without the RStudio interface. From the repository folder in a terminal
+(one thread per process, so that CPU use stays under control):
+
+```
+cd ~/DRF-R
+# default: verification, one-replication demo, all tables and figures from results/
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 Rscript -e 'rmarkdown::render("DRF-R_pipeline.Rmd")'
+
+# full re-run in the background (simulation about 12 hours on 20 cores, benchmark about 3 hours)
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 nohup Rscript -e 'rmarkdown::render("DRF-R_pipeline.Rmd",
+  params = list(full_simulation = TRUE, full_benchmark = TRUE, cores = 20))' > pipeline.log 2>&1 &
+ls output/simulation/mc | wc -l     # progress of the simulation (target 5400)
+ls output/benchmark/cv | wc -l      # progress of the benchmark (target 875)
+tail pipeline.log
+```
+
+Finished tasks are saved one file per task, so an interrupted run continues where it stopped.
+
+If `Rscript` reports that pandoc is missing, use the copy bundled with RStudio Server: in the RStudio console run
+`Sys.getenv("RSTUDIO_PANDOC")`, then in the terminal `export RSTUDIO_PANDOC=<that path>` before `Rscript`.
+
+## Configuration
+
+```{r config}
+REPO      <- normalizePath(".")
+abs_path  <- function(p) if (grepl("^(/|~|[A-Za-z]:)", p)) path.expand(p) else file.path(REPO, p)
+OUT_DIR   <- abs_path(params$out_dir)
+TAB_DIR   <- file.path(OUT_DIR, "tables")
+FIG_DIR   <- file.path(OUT_DIR, "figures")
+BUILD_DIR <- file.path(REPO, "build")
+DATA_BM   <- abs_path(params$data_dir)
+SIM_DIR   <- if (params$full_simulation) file.path(OUT_DIR, "simulation") else file.path(REPO, "results", "simulation")
+BM_DIR    <- if (params$full_benchmark)  file.path(OUT_DIR, "benchmark")  else file.path(REPO, "results", "benchmark")
+for (d in c(TAB_DIR, FIG_DIR, SIM_DIR, BM_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+REQUIRED <- c(file.path(REPO, "src", c("classTree.c", "regrf_drf.c", "regTree_drf.c", "rf.c", "rfsub_drf.f",
+                                        "rfutils.c", "rf.h")),
+              file.path(REPO, "src", "legacy", "regTree_drf_fixed.c"), file.path(REPO, "R", "drf_r.R"))
+if (!params$full_simulation)
+  REQUIRED <- c(REQUIRED, file.path(SIM_DIR, c(paste0("per_replication_part", 1:3, ".csv.gz"), "per_replication_ETp.csv.gz",
+                                               "per_replication_mtryp.csv.gz", "bias_variance.csv", "bias_variance_ETp.csv")))
+if (!params$full_benchmark) REQUIRED <- c(REQUIRED, file.path(BM_DIR, c("per_fold.csv.gz", "dataset_info.csv")))
+missing <- REQUIRED[!file.exists(REQUIRED)]
+if (length(missing)) stop("Input files not found:\n", paste(missing, collapse = "\n"), call. = FALSE)
+
+Sys.setenv(OMP_NUM_THREADS = "1", OPENBLAS_NUM_THREADS = "1", MKL_NUM_THREADS = "1",
+           OMP_THREAD_LIMIT = "1", R_RANGER_NUM_THREADS = "1")
+T_START <- Sys.time()
+data.frame(setting = c("repository", "simulation results", "benchmark results", "benchmark data", "output",
+                       "full simulation", "full benchmark", "cores"),
+           value = c(REPO, SIM_DIR, BM_DIR, DATA_BM, OUT_DIR, params$full_simulation, params$full_benchmark, params$cores))
+```
+
+## Packages
+
+```{r packages}
+need <- c("randomForest", "ranger")
+miss <- need[!vapply(need, requireNamespace, TRUE, quietly = TRUE)]
+if (length(miss)) stop("Install first: install.packages(c(", paste0('"', miss, '"', collapse = ", "), "))", call. = FALSE)
+suppressPackageStartupMessages({ library(randomForest); library(ranger) })
+has_openxlsx <- requireNamespace("openxlsx", quietly = TRUE)
+c(R = R.version.string, randomForest = as.character(packageVersion("randomForest")),
+  ranger = as.character(packageVersion("ranger")), openxlsx = has_openxlsx)
+```
+
+Method codes, labels, and plotting styles used in all tables and figures. RF-NB is RF without the tree-level
+bootstrap (every tree is grown on all training cases); it equals DRF-R with $\tau > 1$.
+
+```{r labels}
+LAB <- c(RF = "RF", RF_TB = "RF-NB", RF_SS = "RF-SS", ET = "ET (m=3)", ET_p = "ET (m=p)",
+         DRF_a000 = "DRF-R tau=0", DRF_a005 = "DRF-R tau=0.05", DRF_a010 = "DRF-R tau=0.1", DRF_a020 = "DRF-R tau=0.2",
+         RF_p = "RF (m=p)", DRF_a000_p = "DRF-R tau=0 (m=p)", DRF_a010_p = "DRF-R tau=0.1 (m=p)")
+STYLE <- data.frame(method = c("DRF_a000", "DRF_a005", "DRF_a010", "DRF_a020", "RF_TB", "ET_p", "RF"),
+                    col = c("#0072B2", "#56B4E9", "#009E73", "#E69F00", "#000000", "#CC79A7", "#D55E00"),
+                    pch = c(16, 15, 18, 17, 25, 4, 8), lty = c(1, 1, 1, 1, 2, 3, 2), stringsAsFactors = FALSE)
+PLOTMATH <- list(DRF_a000 = expression("DRF-R" ~ tau == 0), DRF_a005 = expression("DRF-R" ~ tau == 0.05),
+                 DRF_a010 = expression("DRF-R" ~ tau == 0.1), DRF_a020 = expression("DRF-R" ~ tau == 0.2),
+                 RF_TB = "RF-NB", ET_p = expression("ET (" * m == p * ")"), RF = "RF")
+G   <- function(m, k, s = STYLE) s[s$method == m, k]
+pml <- function(ms) do.call(c, lapply(ms, function(m) as.expression(PLOTMATH[[m]])))
+legend_bottom <- function(ms, ncol, cex = 0.85, lines = TRUE, s = STYLE) {
+  par(fig = c(0, 1, 0, 1), oma = c(0, 0, 0, 0), mar = c(0, 0, 0, 0), new = TRUE)
+  plot.new()
+  legend("bottom", legend = pml(ms), col = sapply(ms, G, "col", s), pch = sapply(ms, G, "pch", s),
+         pt.bg = sapply(ms, G, "col", s), lty = if (lines) sapply(ms, G, "lty", s) else 0,
+         ncol = ncol, bty = "n", cex = cex, xpd = NA)
+}
+# draw a figure inline and save it as a 300 dpi PNG
+show_fig <- function(draw, file, w = 7.2, h = 3) {
+  png(file.path(FIG_DIR, file), width = w, height = h, units = "in", res = 300, family = "serif", pointsize = 9)
+  draw(); invisible(dev.off())
+  draw()
+}
+tab <- function(x, digits = 3, ...) knitr::kable(x, digits = digits, ...)
+save_tab <- function(x, file, ...) write.csv(x, file.path(TAB_DIR, file), ...)
+write_gz <- function(x, path) { con <- gzfile(path, "w"); on.exit(close(con)); write.csv(x, con, row.names = FALSE) }
+# main simulation results: one file (full re-run) or three parts (repository, to keep each file small)
+read_per_replication <- function(dir) {
+  f <- list.files(dir, pattern = "^per_replication(_part[0-9]+)?\\.csv\\.gz$", full.names = TRUE)
+  do.call(rbind, lapply(sort(f), read.csv))
+}
+```
+
+
+# Building DRF-R from DRF
+
+## Idea
+
+Random forest (RF) draws one bootstrap sample at the start of each tree, so each tree sees about 63.2% of the
+distinct cases. DRF (Han et al. 2020) moves the bootstrap inside the tree: the root holds all cases; at a node that
+is large enough, a bootstrap sample of the node's cases is used **only to choose the split**, and the **original
+cases** are passed to the child nodes. Han et al. (2020) defined DRF for classification. DRF-R changes three things:
+
+| Part | DRF (classification) | DRF-R (regression) |
+|:--|:--|:--|
+| Split criterion | Decrease in Gini index | Decrease in residual sum of squares |
+| Terminal-node value | Majority class | Mean response of the original cases |
+| Node-level bootstrap | Fixed: $n_t \ge 0.1\,n$ | Parameter $\tau$: $n_t \ge \tau n$ |
+
+With $\tau = 0$ every node is bootstrapped; with $\tau > 1$ no node is bootstrapped (RF-NB).
+
+## The algorithm in base R
+
+This base-R version shows each step of one DRF-R tree. The study uses the C implementation (Section 2.3), which
+follows the same rules and is much faster.
+
+**Input:** predictor matrix `X`, response `y`, `mtry`, nodesize `k`, threshold `tau`.
+**Output:** one row per node (`depth`, `n_cases`, `bootstrapped`, `variable`, `cut`, `value`).
+
+```{r manual-functions}
+rss_gain <- function(yy) {                         # decrease in RSS at each cut point
+  m <- length(yy); cs <- cumsum(yy)[-m]; tot <- sum(yy); nl <- seq_len(m - 1)
+  cs^2 / nl + (tot - cs)^2 / (m - nl) - tot^2 / m
+}
+best_split <- function(X, y, idx, vars) {          # best split among the candidate variables
+  best <- list(score = 1e-10, j = NA, c = NA)
+  for (j in vars) {
+    xj <- X[idx, j]; o <- order(xj); x <- xj[o]; m <- length(x)
+    ok <- x[-m] < x[-1]
+    if (!any(ok)) next
+    s <- rss_gain(y[idx][o]); s[!ok] <- -Inf; i <- which.max(s)
+    if (s[i] > best$score) best <- list(score = s[i], j = j, c = (x[i] + x[i + 1]) / 2)
+  }
+  best
+}
+grow_tree_manual <- function(X, y, mtry, k, tau) {
+  n <- nrow(X)
+  members <- list(seq_len(n)); depth <- 0L                     # root = all original cases
+  variable <- cut <- NA_real_; left <- right <- NA_integer_; boot <- NA
+  t <- 1L
+  while (t <= length(members)) {
+    I <- members[[t]]
+    if (length(I) > k) {
+      boot[t] <- length(I) >= tau * n                          # threshold rule
+      S <- if (boot[t]) I[sample.int(length(I), replace = TRUE)] else I
+      sp <- best_split(X, y, S, sample(ncol(X), mtry))         # split searched on S
+      if (!is.na(sp$j)) {
+        m <- length(members)
+        members[[m + 1]] <- I[X[I, sp$j] <= sp$c]              # ORIGINAL cases are passed down
+        members[[m + 2]] <- I[X[I, sp$j] > sp$c]
+        variable[t] <- sp$j; cut[t] <- sp$c; left[t] <- m + 1L; right[t] <- m + 2L
+        depth[m + 1:2] <- depth[t] + 1L
+      }
+    }
+    t <- t + 1L
+  }
+  M <- length(members); pad <- function(v) { length(v) <- M; v }
+  data.frame(node = seq_len(M), depth = pad(depth), n_cases = lengths(members), bootstrapped = pad(boot),
+             variable = pad(variable), cut = pad(cut), left = pad(left), right = pad(right),
+             value = sapply(members, function(I) mean(y[I])))
+}
+```
+
+One tree on a small dataset ($n = 300$, five predictors, step response in $x_1$):
+
+```{r manual-example}
+set.seed(2)
+Xc <- matrix(runif(300 * 5), 300, 5)
+yc <- 3 * (Xc[, 1] > 0.5) + rnorm(300, sd = 0.5)
+tree_c <- grow_tree_manual(Xc, yc, mtry = 1, k = 5, tau = 0.1)
+head(transform(tree_c, cut = round(cut, 3), value = round(value, 3)), 10)
+with(tree_c[!is.na(tree_c$variable), ], table(depth, bootstrapped))
+```
+
+With $\tau = 0.1$ only the large nodes near the root are bootstrapped. The share of tree levels that receive the
+bootstrap is approximated by $\psi(n;\tau,k) \approx \min\{1, \log_2(1/\tau)/\log_2(n/k)\}$:
+
+```{r psi}
+psi <- function(n, tau = 0.1, k = 5) pmin(1, log2(1 / tau) / log2(n / k))
+round(c(levels_bootstrapped = log2(1 / 0.1), `n=100` = psi(100), `n=650` = psi(650), `n=5000` = psi(5000)), 2)
+```
+
+## The C implementation
+
+DRF-R changes two regression files of the C code of Han et al. (2020): `regrf_drf.c` removes the tree-level
+bootstrap, and `regTree_drf.c` adds the node-level bootstrap with threshold $\tau$ (`drf_ambang`) that is set from R.
+
+```{r c-code}
+diff_lines <- function(f, pattern) { l <- readLines(f); i <- grep(pattern, l); cat(paste0(i, ": ", l[i]), sep = "\n") }
+diff_lines(file.path(REPO, "src", "regrf_drf.c"), "DRF|in\\[n\\] = 1")
+diff_lines(file.path(REPO, "src", "regTree_drf.c"), "drf_ambang")
+```
+
+### Compiling three libraries
+
+Each library is compiled from the files in `src/` with `R CMD SHLIB` into its own folder under `build/`:
+
+* **DRF-R** (`DRFR.so`): the method studied here;
+* **DRF-R, fixed threshold** (`DRFR_fixed.so`): `regTree_drf.c` replaced by `src/legacy/regTree_drf_fixed.c`;
+* **DRF of Han et al.** (`DRF_Han.so`): `regrf_drf.c` and `regTree_drf.c` replaced by Han's unchanged
+  `regrf.c` and `regTree.c` from `src/han_original/`.
+
+```{r compile}
+source(file.path(REPO, "R", "drf_r.R"))
+SRC <- file.path(REPO, "src")
+DLL_DRFR  <- drf_build(SRC, file.path(BUILD_DIR, "drfr"), "DRFR.so")
+DLL_FIXED <- drf_build(SRC, file.path(BUILD_DIR, "drfr_fixed"), "DRFR_fixed.so", set_default = FALSE,
+                       replace = c(regTree_drf.c = file.path(SRC, "legacy", "regTree_drf_fixed.c")))
+HAN_FILES <- file.path(SRC, "han_original", c("regrf.c", "regTree.c"))
+HAN_OK <- all(file.exists(HAN_FILES))
+DLL_HAN <- if (HAN_OK) drf_build(SRC, file.path(BUILD_DIR, "drf_han"), "DRF_Han.so", set_default = FALSE,
+                                 replace = c(regrf_drf.c = HAN_FILES[1], regTree_drf.c = HAN_FILES[2])) else NA
+LIB_PATH <- normalizePath(file.path(BUILD_DIR, "drfr", "DRFR.so"))
+c(DRF_R = DLL_DRFR, DRF_R_fixed = DLL_FIXED, DRF_Han = DLL_HAN, default = DRF_DLL)
+tools::md5sum(file.path(SRC, c("regrf_drf.c", "regTree_drf.c")))
+```
+
+### Setting $\tau$ and fitting a forest
+
+`drf_set_tau()` stores $\tau$ in the loaded library; `drf()` sets $\tau$ and calls `DRF.default()`, a copy of
+`FuncDRF.R` of Han et al. (2020) whose `.C` calls point to the chosen library. The result has class
+`randomForest`, so `predict()` and `getTree()` of the randomForest package work on it.
+
+```{r tau-and-fit}
+drf_set_tau(0.2); drf_get_tau()
+drf_set_tau(0.1); drf_get_tau()
+set.seed(1)
+xd <- matrix(runif(600 * 5), 600, 5, dimnames = list(NULL, paste0("X", 1:5)))
+yd <- 10 * sin(pi * xd[, 1] * xd[, 2]) + 5 * xd[, 3] + rnorm(600)
+fit_d <- drf(xd[1:500, ], yd[1:500], tau = 0.1, ntree = 200, nodesize = 5)
+class(fit_d)
+c(ntree = fit_d$ntree, mtry = fit_d$mtry, mean_terminal_nodes = mean((fit_d$forest$ndbigtree + 1) / 2))
+c(test_MSE = mean((yd[501:600] - predict(fit_d, xd[501:600, ]))^2), oob_times = mean(fit_d$oob.times))
+```
+
+`oob.times` is 0 because no tree is grown on a bootstrap sample; the out-of-bag error is therefore not
+available and test or cross-validation error is used instead.
+
+
+# Verification of the implementation (Table 2)
+
+## Stage 1: the original code of Han et al. on a numeric response
+
+100 regression datasets (linear, Friedman, or step function; $n = 100$ or 500; SNR 4; 100 trees) and 20
+classification datasets. Seeds: `set.seed(k)` for the data and `set.seed(1000 + k)` (`2000 + k` for
+classification) before each forest. The measure is the mean of `oob.times`, the number of trees that do not
+contain a case; without a tree-level bootstrap `oob.times` is 0.
+
+```{r dgp-common}
+P <- 10
+make_x <- function(n) matrix(runif(n * P), n, P, dimnames = list(NULL, paste0("X", 1:P)))
+f_true <- function(x, fun) {
+  step <- 2 * (x[, 1] > 0.5) + (x[, 2] > 0.5) - 2 * (x[, 1] > 0.5) * (x[, 2] > 0.5)
+  switch(fun,
+         linear   = 2 * x[, 1] + x[, 2] - x[, 3],
+         friedman = 10 * sin(pi * x[, 1] * x[, 2]) + 20 * (x[, 3] - 0.5)^2 + 10 * x[, 4] + 5 * x[, 5],
+         step     = step,
+         mixed    = step + 2 * sin(pi * x[, 3] * x[, 4]) + 4 * (x[, 5] - 0.5)^2)
+}
+generate <- function(n, fun, snr, var_f) {
+  x <- make_x(n); f <- f_true(x, fun)
+  list(x = x, f = f, y = f + rnorm(n, 0, sqrt(var_f[[fun]] / snr)))
+}
+forest_summary <- function(fit) c(oob = mean(fit$oob.times), leaves = mean(colSums(fit$forest$nodestatus == -1)))
+```
+
+```{r stage1, eval = HAN_OK}
+set.seed(2026)
+VAR_F_V <- sapply(c(linear = "linear", friedman = "friedman", step = "step", mixed = "mixed"),
+                  function(f) var(f_true(make_x(1e5), f)))
+drf_set_tau(0.1)
+A <- do.call(rbind, lapply(1:100, function(k) {
+  set.seed(k)
+  fun <- sample(c("linear", "friedman", "step"), 1); n <- sample(c(100, 500), 1)
+  tr <- generate(n, fun, 4, VAR_F_V); te <- generate(500, fun, 4, VAR_F_V)
+  set.seed(1000 + k); rf  <- randomForest(tr$x, tr$y, ntree = 100)
+  set.seed(1000 + k); han <- DRF.default(tr$x, tr$y, ntree = 100, dll = DLL_HAN)
+  set.seed(1000 + k); drr <- DRF.default(tr$x, tr$y, ntree = 100, dll = DLL_DRFR)
+  p_rf <- predict(rf, te$x); p_han <- predict(han, te$x)
+  data.frame(k = k, fun = fun, n = n,
+             pred_identical = isTRUE(all.equal(p_rf, p_han, tolerance = 1e-12)),
+             struct_identical = identical(rf$forest$ndbigtree, han$forest$ndbigtree),
+             oob_identical = identical(rf$oob.times, han$oob.times),
+             t(setNames(forest_summary(rf), c("oob_RF", "leaves_RF"))),
+             t(setNames(forest_summary(han), c("oob_Han", "leaves_Han"))),
+             t(setNames(forest_summary(drr), c("oob_DRFR", "leaves_DRFR"))))
+}))
+AK <- do.call(rbind, lapply(1:20, function(k) {
+  set.seed(k)
+  tr <- generate(500, "friedman", 4, VAR_F_V); cls <- factor(tr$y > median(tr$y))
+  set.seed(2000 + k); rf  <- randomForest(tr$x, cls, ntree = 100)
+  set.seed(2000 + k); han <- DRF.default(tr$x, cls, ntree = 100, dll = DLL_HAN)
+  data.frame(k = k, oob_RF = mean(rf$oob.times), oob_Han = mean(han$oob.times))
+}))
+stage1 <- data.frame(
+  measure = c("Predictions identical to RF (% of 100 datasets)", "Forest structure identical to RF (%)",
+              "oob.times identical to RF (%)", "Mean oob.times, regression", "Mean terminal nodes per tree, regression",
+              "Mean oob.times, classification (20 datasets)"),
+  RF      = c(NA, NA, NA, mean(A$oob_RF), mean(A$leaves_RF), mean(AK$oob_RF)),
+  DRF_Han = c(100 * mean(A$pred_identical), 100 * mean(A$struct_identical), 100 * mean(A$oob_identical),
+              mean(A$oob_Han), mean(A$leaves_Han), mean(AK$oob_Han)),
+  DRF_R   = c(NA, NA, NA, mean(A$oob_DRFR), mean(A$leaves_DRFR), NA))
+tab(stage1, digits = 2)
+save_tab(A, "T2a_stage1_per_dataset.csv", row.names = FALSE); save_tab(stage1, "T2a_stage1.csv", row.names = FALSE)
+```
+
+```{r stage1-missing, eval = !HAN_OK, echo = FALSE}
+cat("Stage 1 skipped: src/han_original/regrf.c and regTree.c were not found.\n"); stage1 <- NULL
+```
+
+On a numeric response the original code of Han et al. behaves like RF: its mean `oob.times` (about 36.7 of 100
+trees) and its tree size are practically those of RF, so it still draws a bootstrap sample for every tree. Its
+predictions are not bit-identical to those of the installed randomForest package, but the forest is of the same
+kind. DRF-R gives `oob.times` = 0. On classification the original code gives 0: the DRF mechanism of the original
+code is active only on the classification path.
+
+## Stage 2: node-by-node check of 50 trees
+
+Every node of a DRF-R forest is checked: (a) the terminal-node value equals the mean response of the original
+cases; (b) at small nodes ($n_t < 0.1n$) the cut lies between two consecutive original values and the split is
+optimal on the original cases; (c) at large nodes ($n_t \ge 0.1n$) the bootstrap leaves a trace: the cut skips
+original values or the split is not optimal on the original cases. To make optimality testable, mtry $= p = 3$.
+
+```{r stage2-functions}
+TOL <- 1e-9
+get_tree <- function(fit, k) {                     # structure of tree k of a randomForest object
+  f <- fit$forest; nd <- f$ndbigtree[k]
+  data.frame(left = f$leftDaughter[1:nd, k], right = f$rightDaughter[1:nd, k], var = f$bestvar[1:nd, k],
+             cut = f$xbestsplit[1:nd, k], status = f$nodestatus[1:nd, k], pred = f$nodepred[1:nd, k])
+}
+node_members <- function(tr, x) {                  # original cases in each node
+  a <- vector("list", nrow(tr)); a[[1]] <- seq_len(nrow(x))
+  for (k in seq_len(nrow(tr))) {
+    if (tr$status[k] == -1 || tr$left[k] == 0) next
+    idx <- a[[k]]; goes_left <- x[idx, tr$var[k]] <= tr$cut[k]
+    a[[tr$left[k]]] <- idx[goes_left]; a[[tr$right[k]]] <- idx[!goes_left]
+  }
+  a
+}
+max_gain <- function(xv, yv) {                     # largest RSS decrease on the original cases
+  o <- order(xv); xs <- xv[o]; ys <- yv[o]; m <- length(ys)
+  if (m < 2) return(-Inf)
+  g <- rss_gain(ys); ok <- xs[-m] < xs[-1]
+  if (any(ok)) max(g[ok]) else -Inf
+}
+gain_at <- function(xv, yv, c) {
+  l <- xv <= c
+  sum(yv[l])^2 / sum(l) + sum(yv[!l])^2 / sum(!l) - sum(yv)^2 / length(yv)
+}
+cut_type <- function(xv, c) {
+  u <- sort(unique(xv))
+  if (length(u) < 2) return("invalid")
+  if (any(abs((u[-1] + u[-length(u)]) / 2 - c) < 1e-12)) return("consecutive")
+  mid <- outer(u, u, "+") / 2
+  if (any(abs(mid[upper.tri(mid)] - c) < 1e-12)) "skipping" else "invalid"
+}
+check_forest <- function(fit, x, y, n) {
+  out <- list()
+  for (b in seq_len(fit$ntree)) {
+    tr <- get_tree(fit, b); a <- node_members(tr, x)
+    for (k in seq_len(nrow(tr))) {
+      idx <- a[[k]]; nt <- length(idx); terminal <- tr$status[k] == -1
+      row <- data.frame(tree = b, node = k, n_t = nt, terminal = terminal, boot_active = nt >= 0.1 * n,
+                        mean_original = NA, type = NA, optimal = NA)
+      if (terminal) {
+        row$mean_original <- nt > 0 && abs(tr$pred[k] - mean(y[idx])) < TOL * max(1, abs(tr$pred[k]))
+      } else {
+        v <- tr$var[k]; yv <- y[idx]
+        row$type <- cut_type(x[idx, v], tr$cut[k])
+        best <- max(sapply(seq_len(ncol(x)), function(j) max_gain(x[idx, j], yv)))
+        row$optimal <- gain_at(x[idx, v], yv, tr$cut[k]) >= best - TOL * (1 + abs(best))
+      }
+      out[[length(out) + 1]] <- row
+    }
+  }
+  do.call(rbind, out)
+}
+```
+
+**Input:** $n = 200$, $p = 3$, $y = 2\,\mathbf 1(x_1 > 0.5) + x_2 + \varepsilon$, $\varepsilon \sim N(0, 0.5^2)$.
+
+```{r stage2}
+drf_set_tau(0.1)
+set.seed(2026)
+x2 <- matrix(runif(200 * 3), 200, 3, dimnames = list(NULL, paste0("X", 1:3)))
+y2 <- 2 * (x2[, 1] > 0.5) + x2[, 2] + rnorm(200, 0, 0.5)
+fit2 <- DRF.default(x2, y2, ntree = 50, mtry = 3, nodesize = 5)
+chk <- check_forest(fit2, x2, y2, 200)
+tm <- chk[chk$terminal, ]; sp <- chk[!chk$terminal, ]; sm <- sp[!sp$boot_active, ]; lg <- sp[sp$boot_active, ]
+stage2 <- data.frame(
+  check = c("oob.times of DRF-R (mean)", "Terminal-node value = mean response of original cases",
+            "n_t < 0.1n: cut between two consecutive original values", "n_t < 0.1n: split optimal",
+            "n_t >= 0.1n: cut skips original values", "n_t >= 0.1n: split not optimal on original cases"),
+  result = c(sprintf("%.2f", mean(fit2$oob.times)),
+             sprintf("%d of %d", sum(tm$mean_original), nrow(tm)),
+             sprintf("%d of %d", sum(sm$type == "consecutive"), nrow(sm)),
+             sprintf("%d of %d", sum(sm$optimal), nrow(sm)),
+             sprintf("%d of %d (%.1f%%)", sum(lg$type == "skipping"), nrow(lg), 100 * mean(lg$type == "skipping")),
+             sprintf("%d of %d (%.1f%%)", sum(!lg$optimal), nrow(lg), 100 * mean(!lg$optimal))))
+tab(stage2)
+save_tab(stage2, "T2b_stage2.csv", row.names = FALSE); save_tab(chk, "T2b_stage2_nodes.csv", row.names = FALSE)
+```
+
+## Stage 3: the threshold parameter
+
+Three equivalence checks: (i) $\tau = 0.1$ gives the same predictions as the code with the fixed threshold;
+(ii) $\tau > 1$ with mtry $= p$ is compared with RF without the tree-level bootstrap; (iii) $\tau = 0$ gives
+different trees. **Input:** mixed function, $n = 400$, $p = 10$, 200 test points.
+
+```{r stage3}
+MTRY <- floor(P / 3)
+set.seed(7); x3 <- make_x(400); y3 <- f_true(x3, "mixed") + rnorm(400, 0, 0.5); xt3 <- make_x(200)
+set.seed(11); p_fixed <- predict(DRF.default(x3, y3, ntree = 50, mtry = MTRY, dll = DLL_FIXED), xt3)
+drf_set_tau(0.1); set.seed(11); p_tau <- predict(DRF.default(x3, y3, ntree = 50, mtry = MTRY), xt3)
+drf_set_tau(2); set.seed(12); fd <- DRF.default(x3, y3, ntree = 5, mtry = P)
+set.seed(12); fr <- randomForest(x3, y3, ntree = 5, mtry = P, replace = FALSE, sampsize = 400)
+drf_set_tau(0); set.seed(13); f0 <- DRF.default(x3, y3, ntree = 5, mtry = P)
+drf_set_tau(0.1)
+stage3 <- data.frame(test = c("(i) tau = 0.1 vs fixed-threshold code", "(ii) tau > 1 vs RF without tree-level bootstrap",
+                              "(iii) tau = 0 vs tau > 1"),
+                     max_abs_prediction_difference = c(max(abs(p_fixed - p_tau)), max(abs(predict(fd, xt3) - predict(fr, xt3))),
+                                                       max(abs(predict(f0, xt3) - predict(fd, xt3)))))
+tab(stage3, digits = 4)
+save_tab(stage3, "T2c_stage3.csv", row.names = FALSE)
+trees3 <- t(sapply(1:5, function(b) {
+  td <- get_tree(fd, b); tr <- get_tree(fr, b); m <- min(nrow(td), nrow(tr))
+  same <- td$var[1:m] == tr$var[1:m] & abs(td$cut[1:m] - tr$cut[1:m]) < 1e-12
+  c(tree = b, nodes_DRFR = nrow(td), nodes_RFNB = nrow(tr), percent_identical = 100 * mean(same))
+}))
+tab(trees3, digits = 1)
+save_tab(trees3, "T2d_stage3_trees.csv", row.names = FALSE)
+```
+
+The remaining difference in test (ii) comes from tie-breaking: randomForest permutes the cases of each tree, which
+shifts the random-number stream, while the tree structures are nearly the same.
+
+
+# Monte Carlo simulation
+
+## Design
+
+```{r design}
+R_REP   <- 100                                    # replications per data condition
+NTREE   <- 200
+B_GRID  <- c(1, 2, 5, 10, 20, 50, 100, 150, 200)  # forest sizes for the check of Equation (17)
+M_EVAL  <- 300                                    # fixed evaluation points for bias and variance
+SEED    <- 2026
+R_MTRYP <- 50                                     # replications for the mtry = p supplement
+DESIGN  <- expand.grid(fun = c("linear", "step", "mixed"), N = c(200, 500, 1000, 2000, 4000, 10000),
+                       snr = c(1, 4, 10), stringsAsFactors = FALSE)
+NODESIZE <- c(ns5 = 0, ns2 = 0.02, ns5p = 0.05, ns10 = 0.10)   # 0 = 5 cases, otherwise share of n
+METHODS  <- c("RF", "RF_TB", "ET", "DRF_a000", "DRF_a005", "DRF_a010", "DRF_a020")
+MTRYP    <- c("RF_p", "DRF_a000_p", "DRF_a010_p")
+TAU      <- c(DRF_a000 = 0, DRF_a005 = 0.05, DRF_a010 = 0.10, DRF_a020 = 0.20, DRF_a000_p = 0, DRF_a010_p = 0.10)
+FACTORS  <- c("fun", "N", "snr", "nodesize")
+c(data_conditions = nrow(DESIGN), replications = R_REP, nodesizes = length(NODESIZE),
+  methods = length(METHODS) + 1, tasks = nrow(DESIGN) * R_REP)
+head(DESIGN, 9)
+```
+
+Each replication generates one dataset of size $N$, splits it at random into two halves, trains every method on
+one half and tests it on the other, in both directions. Data, halves, and tree seeds are the same for all methods
+and nodesizes, so all comparisons are paired. ET with $m = p$ and the mtry $= p$ supplement (Table A2) use the same
+data and seeds.
+
+## Data-generating process
+
+Ten predictors uniform on (0, 1); the linear function uses $x_1$–$x_3$, the step function $x_1$–$x_2$, the mixed
+function $x_1$–$x_5$. Error variance $\sigma^2 = \mathrm{Var}\{f(X)\}/\mathrm{SNR}$, with
+$\mathrm{Var}\{f(X)\}$ computed from $10^5$ points.
+
+```{r dgp}
+set.seed(SEED)
+VAR_F <- sapply(c(linear = "linear", step = "step", mixed = "mixed"), function(f) var(f_true(make_x(1e5), f)))
+set.seed(SEED + 999)
+X0 <- make_x(M_EVAL)                                  # fixed evaluation points
+F0 <- sapply(names(VAR_F), function(f) f_true(X0, f))
+round(VAR_F, 4)
+```
+
+## Fitting and measuring a forest
+
+```{r sim-functions}
+fit_forest <- function(method, x, y, ns, seed) {
+  set.seed(seed)
+  m <- if (grepl("_p$", method)) P else MTRY
+  switch(method,
+    RF    = randomForest(x, y, ntree = NTREE, mtry = MTRY, nodesize = ns),
+    RF_p  = randomForest(x, y, ntree = NTREE, mtry = P, nodesize = ns),
+    RF_TB = randomForest(x, y, ntree = NTREE, mtry = MTRY, nodesize = ns, replace = FALSE, sampsize = nrow(x)),
+    ET    = , ET_p = ranger(x = as.data.frame(x), y = y, num.trees = NTREE, mtry = m, min.node.size = ns,
+                            splitrule = "extratrees", num.random.splits = 1, replace = FALSE, sample.fraction = 1,
+                            num.threads = 1, seed = seed),
+    { drf_set_tau(TAU[[method]]); DRF.default(x, y, ntree = NTREE, mtry = m, nodesize = ns) })
+}
+predict_forest <- function(fit, x, all = FALSE) {
+  if (inherits(fit, "ranger")) return(predict(fit, data = as.data.frame(x), predict.all = all, num.threads = 1)$predictions)
+  if (all) predict(fit, x, predict.all = TRUE)$individual else predict(fit, x)
+}
+n_leaves <- function(fit) {
+  if (inherits(fit, "ranger")) return(mean((lengths(fit$forest$split.varIDs) + 1) / 2))
+  mean((fit$forest$ndbigtree + 1) / 2)
+}
+measure_forest <- function(fit, x_tr, y_tr, x_te, f_te, s2) {
+  ind <- predict_forest(fit, x_te, TRUE)                              # prediction of every tree
+  cum <- sweep(t(apply(ind, 1, cumsum)), 2, seq_len(NTREE), "/")      # mean of the first B trees
+  e   <- ind - f_te
+  ce  <- suppressWarnings(cor(e))
+  c(setNames(colMeans((cum[, B_GRID, drop = FALSE] - f_te)^2), paste0("MSE_B", B_GRID)),
+    MSE_tree    = mean(e^2),
+    rho_tree    = (sum(ce, na.rm = TRUE) - NTREE) / (NTREE * (NTREE - 1)),
+    var_tree    = mean(apply(ind, 1, var)),
+    train_ratio = mean((y_tr - predict_forest(fit, x_tr))^2) / s2,
+    leaves      = n_leaves(fit))
+}
+```
+
+`MSE_B200` (= $\mathrm{MSE}_f$) is the error against the true function with 200 trees; `var_tree` is the
+between-tree variance $\bar V$; `rho_tree` the mean correlation of tree errors; `train_ratio` the training error
+divided by $\sigma^2$.
+
+## One replication, step by step
+
+Example: condition 7 (linear function, $N = 1000$, SNR 1), replication 1, nodesize 5, direction 1.
+
+**Step 1. Generate the data.**
+
+```{r rep-step1}
+kd <- 7; r <- 1
+cond <- DESIGN[kd, ]; cond
+set.seed(SEED + 1e5 * kd + r)
+d <- generate(cond$N, cond$fun, cond$snr, VAR_F)
+s2 <- VAR_F[[cond$fun]] / cond$snr
+round(head(cbind(d$x[, 1:4], f = d$f, y = d$y)), 3)
+c(var_f = var(d$f), sigma2 = s2, empirical_SNR = var(d$f) / var(d$y - d$f))
+```
+
+```{r rep-step1-plot, fig.height = 3}
+show_fig(function() {
+  par(mfrow = c(1, 2), mar = c(4, 4, 2, 1))
+  plot(d$x[, 1], d$y, pch = 19, cex = 0.4, col = "grey50", xlab = "X1", ylab = "y", main = "Response vs X1")
+  plot(d$f, d$y, pch = 19, cex = 0.4, col = "grey50", xlab = "true f(x)", ylab = "y", main = "Response vs f(x)")
+  abline(0, 1, col = "red")
+}, "demo_replication1_data.png", h = 3)
+```
+
+**Step 2. Split into two halves.**
+
+```{r rep-step2}
+idx <- sample(cond$N)
+halves <- list(idx[seq_len(cond$N / 2)], idx[-seq_len(cond$N / 2)])
+a <- 1; tr <- halves[[a]]; te <- halves[[3 - a]]
+c(n_train = length(tr), n_test = length(te), overlap = length(intersect(tr, te)))
+```
+
+**Step 3. Train every method and measure it.**
+
+```{r rep-step3}
+ns <- 5; seed_ra <- SEED + 2e7 + 1e5 * kd + 10 * r + a
+demo <- do.call(rbind, lapply(c(METHODS, "ET_p"), function(m) {
+  t0 <- Sys.time()
+  fit <- fit_forest(m, d$x[tr, ], d$y[tr], ns, seed_ra)
+  u <- measure_forest(fit, d$x[tr, ], d$y[tr], d$x[te, ], d$f[te], s2)
+  data.frame(method = m, MSE_f = u[["MSE_B200"]], var_tree = u[["var_tree"]], rho_tree = u[["rho_tree"]],
+             train_ratio = u[["train_ratio"]], leaves = u[["leaves"]],
+             seconds = as.numeric(difftime(Sys.time(), t0, units = "secs")))
+}))
+demo$ratio_to_RF <- demo$MSE_f / demo$MSE_f[demo$method == "RF"]
+tab(demo, digits = 4)
+save_tab(demo, "demo_replication1_direction1.csv", row.names = FALSE)
+```
+
+**Step 4. Predictions against the true function** (RF and DRF-R with $\tau = 0.1$).
+
+```{r rep-step4, fig.height = 3.2}
+fit_rf  <- fit_forest("RF", d$x[tr, ], d$y[tr], ns, seed_ra)
+fit_drf <- fit_forest("DRF_a010", d$x[tr, ], d$y[tr], ns, seed_ra)
+show_fig(function() {
+  par(mfrow = c(1, 2), mar = c(4, 4, 2, 1))
+  for (f in list(list(fit_rf, "RF"), list(fit_drf, "DRF-R, tau = 0.1"))) {
+    plot(d$f[te], predict_forest(f[[1]], d$x[te, ]), pch = 19, cex = 0.4, col = "grey40",
+         xlab = "true f(x), test half", ylab = "prediction", main = f[[2]])
+    abline(0, 1, col = "red")
+  }
+}, "demo_replication1_predictions.png", h = 3.2)
+```
+
+**Step 5. The complete replication.** The function repeats Steps 2–3 for the four nodesizes and both directions,
+adds the mtry $= p$ methods (nodesize 5, replications 1–50), and stores the predictions at the fixed points `X0`
+(direction 1) for the bias–variance decomposition. This is exactly what each parallel task of the full run does.
+
+```{r one-replicate}
+one_replicate <- function(kd, r) {
+  cond <- DESIGN[kd, ]
+  set.seed(SEED + 1e5 * kd + r)
+  d <- generate(cond$N, cond$fun, cond$snr, VAR_F)
+  s2 <- VAR_F[[cond$fun]] / cond$snr
+  idx <- sample(cond$N)
+  halves <- list(idx[seq_len(cond$N / 2)], idx[-seq_len(cond$N / 2)])
+  n_tr <- cond$N / 2
+  out <- list(); pred0 <- list()
+  for (nm in names(NODESIZE)) {
+    ns <- if (NODESIZE[[nm]] == 0) 5 else max(5, ceiling(NODESIZE[[nm]] * n_tr))
+    meth <- c(METHODS, "ET_p", if (nm == "ns5" && r <= R_MTRYP) MTRYP)
+    for (a in 1:2) {
+      tr <- halves[[a]]; te <- halves[[3 - a]]
+      for (m in meth) {
+        t0 <- Sys.time()
+        fit <- fit_forest(m, d$x[tr, ], d$y[tr], ns, SEED + 2e7 + 1e5 * kd + 10 * r + a)
+        sec <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+        u <- measure_forest(fit, d$x[tr, ], d$y[tr], d$x[te, ], d$f[te], s2)
+        out[[length(out) + 1]] <- data.frame(cond, nodesize = nm, nodesize_n = ns, n_train = n_tr, r = r, direction = a,
+                                             method = m, t(u), seconds = sec, check.names = FALSE)
+        if (a == 1 && !(m %in% MTRYP)) pred0[[paste(nm, m, sep = "|")]] <- as.numeric(predict_forest(fit, X0))
+      }
+    }
+  }
+  list(measures = do.call(rbind, out), pred0 = pred0)
+}
+```
+
+```{r one-replicate-run}
+rep1 <- one_replicate(7, 1)$measures
+dim(rep1)
+rep1_mean <- aggregate(cbind(MSE_B200, leaves, seconds) ~ method + nodesize, data = rep1, FUN = mean)
+tab(rep1_mean[order(rep1_mean$nodesize, rep1_mean$method), ], digits = 4)
+save_tab(rep1, "demo_replication1_complete.csv", row.names = FALSE)
+```
+
+## Full simulation
+
+Runs only when `full_simulation: true`. Each task (data condition × replication) is saved as one `.rds` file in
+`output/simulation/mc`; existing files are skipped, so an interrupted run resumes. The tasks are spread over
+`params$cores` worker processes, each with one thread.
+
+```{r workers}
+start_workers <- function(n, objects, envir = parent.frame()) {
+  cl <- parallel::makeCluster(n)
+  parallel::clusterCall(cl, function(repo, lib) {
+    Sys.setenv(OMP_NUM_THREADS = "1", OPENBLAS_NUM_THREADS = "1", MKL_NUM_THREADS = "1",
+               OMP_THREAD_LIMIT = "1", R_RANGER_NUM_THREADS = "1")
+    suppressPackageStartupMessages({ library(randomForest); library(ranger) })
+    source(file.path(repo, "R", "drf_r.R")); drf_load(lib); NULL
+  }, REPO, LIB_PATH)
+  parallel::clusterExport(cl, objects, envir = envir)
+  cl
+}
+SIM_OBJECTS <- c("P", "MTRY", "NTREE", "B_GRID", "SEED", "R_MTRYP", "DESIGN", "NODESIZE", "METHODS", "MTRYP", "TAU",
+                 "VAR_F", "X0", "make_x", "f_true", "generate", "fit_forest", "predict_forest", "n_leaves",
+                 "measure_forest", "one_replicate")
+```
+
+```{r sim-full, eval = params$full_simulation}
+MC_DIR <- file.path(SIM_DIR, "mc"); dir.create(MC_DIR, recursive = TRUE, showWarnings = FALSE)
+mc_file <- function(kd, r) file.path(MC_DIR, sprintf("d%02d_r%03d.rds", kd, r))
+run_task <- function(j, tasks) {
+  kd <- tasks$kd[j]; r <- tasks$r[j]
+  if (file.exists(mc_file(kd, r))) return(NULL)
+  res <- tryCatch(one_replicate(kd, r), error = function(e) e)
+  if (inherits(res, "error")) return(sprintf("FAILED d%02d r%03d: %s", kd, r, conditionMessage(res)))
+  saveRDS(res, mc_file(kd, r)); sprintf("d%02d r%03d done", kd, r)
+}
+tasks <- expand.grid(r = seq_len(R_REP), kd = seq_len(nrow(DESIGN)))
+tasks <- tasks[order(-DESIGN$N[tasks$kd], tasks$kd, tasks$r), ]
+tasks <- tasks[!file.exists(mc_file(tasks$kd, tasks$r)), ]
+cat(sprintf("Tasks: %d; still to run: %d\n", nrow(DESIGN) * R_REP, nrow(tasks)))
+if (nrow(tasks)) {
+  t0 <- Sys.time()
+  cl <- start_workers(params$cores, c(SIM_OBJECTS, "MC_DIR", "mc_file"))
+  log <- tryCatch(parallel::parLapplyLB(cl, seq_len(nrow(tasks)), run_task, tasks = tasks),
+                  finally = parallel::stopCluster(cl))
+  failed <- grep("^FAILED", unlist(log), value = TRUE)
+  if (length(failed)) writeLines(failed, file.path(SIM_DIR, "failed_tasks.txt"))
+  cat(sprintf("Finished in %.2f hours; failed tasks: %d\n", as.numeric(difftime(Sys.time(), t0, units = "hours")), length(failed)))
+}
+
+# combine the task files into the five result files read in Section 5
+files <- list.files(MC_DIR, pattern = "\\.rds$", full.names = TRUE)
+all_res <- lapply(files, readRDS)
+H <- do.call(rbind, lapply(all_res, `[[`, "measures"))
+meas <- c(paste0("MSE_B", B_GRID), "MSE_tree", "rho_tree", "var_tree", "train_ratio", "leaves", "seconds")
+per_r <- aggregate(H[, meas], by = H[, c("fun", "N", "snr", "nodesize", "nodesize_n", "n_train", "r", "method")], FUN = mean)
+per_r$MSE_f <- per_r$MSE_B200
+write_gz(per_r[per_r$method %in% METHODS, ], file.path(SIM_DIR, "per_replication.csv.gz"))
+write_gz(per_r[per_r$method == "ET_p", ], file.path(SIM_DIR, "per_replication_ETp.csv.gz"))
+sub <- H[H$nodesize == "ns5" & H$r <= R_MTRYP & H$method %in% c(MTRYP, "RF", "DRF_a000", "DRF_a010", "ET_p"), ]
+write_gz(aggregate(cbind(MSE_f = MSE_B200, leaves, seconds) ~ fun + N + snr + r + method, data = sub, FUN = mean),
+         file.path(SIM_DIR, "per_replication_mtryp.csv.gz"))
+ids <- do.call(rbind, lapply(basename(files), function(b) as.integer(regmatches(b, gregexpr("[0-9]+", b))[[1]])))
+bv <- list()
+for (k in seq_len(nrow(DESIGN))) {
+  sel <- which(ids[, 1] == k); if (length(sel) < 2) next
+  f0 <- F0[, DESIGN$fun[k]]
+  for (key in names(all_res[[sel[1]]]$pred0)) {
+    Pm <- sapply(all_res[sel], function(s) s$pred0[[key]]); mu <- rowMeans(Pm); kk <- strsplit(key, "\\|")[[1]]
+    bv[[length(bv) + 1]] <- data.frame(DESIGN[k, ], nodesize = kk[1], method = kk[2], R = ncol(Pm),
+                                       bias2 = mean((mu - f0)^2), variance = mean(apply(Pm, 1, var)), MSE0 = mean((Pm - f0)^2))
+  }
+}
+bv <- do.call(rbind, bv)
+write.csv(bv[bv$method != "ET_p", ], file.path(SIM_DIR, "bias_variance.csv"), row.names = FALSE)
+write.csv(bv[bv$method == "ET_p", ], file.path(SIM_DIR, "bias_variance_ETp.csv"), row.names = FALSE)
+rm(all_res, H)
+```
+
+
+# Simulation results
+
+## Reading the results
+
+**Input:** `per_replication*.csv.gz` (one row per condition × replication × nodesize × method, mean of the two
+directions) and `per_replication_ETp.csv.gz` (ET with $m = p$), read from `r SIM_DIR`.
+
+```{r read-sim}
+pu <- read_per_replication(SIM_DIR)
+pe <- read.csv(file.path(SIM_DIR, "per_replication_ETp.csv.gz"))
+pu <- rbind(pu, pe[, names(pu)])
+dim(pu)
+table(pu$method, pu$nodesize)
+head(pu[, c("fun", "N", "snr", "nodesize", "r", "method", "MSE_f", "var_tree", "leaves", "seconds")])
+```
+
+**Reproducibility check:** the replication run live in Section 4.4 must give the same errors as the same rows of
+the result files (only the timings differ).
+
+```{r check-replication}
+mp <- read.csv(file.path(SIM_DIR, "per_replication_mtryp.csv.gz"))
+live <- aggregate(MSE_B200 ~ method + nodesize, data = rep1, FUN = mean)
+stored <- rbind(pu[pu$fun == "linear" & pu$N == 1000 & pu$snr == 1 & pu$r == 1, c("method", "nodesize", "MSE_f")],
+                data.frame(mp[mp$fun == "linear" & mp$N == 1000 & mp$snr == 1 & mp$r == 1 & mp$method %in% MTRYP,
+                              c("method", "MSE_f")], nodesize = "ns5")[, c("method", "nodesize", "MSE_f")])
+match_rep <- merge(live, stored)
+c(rows_matched = nrow(match_rep), max_abs_difference = max(abs(match_rep$MSE_B200 - match_rep$MSE_f)))
+```
+
+## Ratio to RF and Wilcoxon tests
+
+For every data condition and nodesize, the error of each method is divided by the error of RF in the same
+replication. Differences are tested with the paired Wilcoxon signed-rank test; the $p$-values of the 216
+conditions are Holm-adjusted per method.
+
+```{r ratio}
+rf_r <- pu[pu$method == "RF", c(FACTORS, "r", "MSE_f")]
+pairs <- merge(pu[pu$method != "RF", c(FACTORS, "r", "method", "MSE_f")], rf_r, by = c(FACTORS, "r"), suffixes = c("", "_RF"))
+pairs$ratio <- pairs$MSE_f / pairs$MSE_f_RF
+ratio <- do.call(rbind, lapply(split(pairs, pairs[, c(FACTORS, "method")], drop = TRUE), function(d)
+  data.frame(d[1, c(FACTORS, "method")], ratio = mean(d$ratio), MCSE = sd(d$ratio) / sqrt(nrow(d)),
+             p = wilcox.test(d$MSE_f, d$MSE_f_RF, paired = TRUE, exact = FALSE)$p.value)))
+ratio$p_holm <- ave(ratio$p, ratio$method, FUN = function(p) p.adjust(p, "holm"))
+ratio$status <- with(ratio, ifelse(p_holm >= 0.05, "not different", ifelse(ratio < 1, "smaller", "larger")))
+rownames(ratio) <- NULL
+head(ratio)
+save_tab(ratio, "ratio_to_RF_per_condition.csv", row.names = FALSE)
+```
+
+### Table 3. Ratio by nodesize
+
+In brackets: number of conditions (out of 54) with error significantly smaller / larger than RF.
+
+```{r table3}
+M_MAIN <- c("DRF_a000", "DRF_a005", "DRF_a010", "DRF_a020", "RF_TB", "ET_p")
+NS <- c("ns5", "ns2", "ns5p", "ns10")
+cell3 <- function(m, ns) {
+  d <- ratio[ratio$method == m & ratio$nodesize == ns, ]
+  sprintf("%.3f (%d/%d)", mean(d$ratio), sum(d$status == "smaller"), sum(d$status == "larger"))
+}
+tab3 <- outer(M_MAIN, NS, Vectorize(cell3))
+dimnames(tab3) <- list(LAB[M_MAIN], c("k = 5", "k = 2% n", "k = 5% n", "k = 10% n"))
+tab(tab3)
+save_tab(tab3, "T3_ratio_by_nodesize.csv")
+```
+
+### Table 4 and Figure 1. Sample size and SNR (nodesize 5)
+
+```{r table4}
+r5 <- ratio[ratio$nodesize == "ns5", ]
+tab4 <- do.call(cbind, lapply(c("DRF_a000", "DRF_a010", "RF_TB"), function(m) {
+  d <- r5[r5$method == m, ]
+  t4 <- tapply(d$ratio, d[, c("N", "snr")], mean)
+  colnames(t4) <- paste0(LAB[m], ": SNR ", colnames(t4)); t4
+}))
+tab(tab4)
+save_tab(tab4, "T4_ratio_N_SNR_ns5.csv")
+```
+
+```{r figure1, fig.height = 2.7}
+show_fig(function() {
+  par(mfrow = c(1, 3), mar = c(3.2, 3.2, 1.6, 0.4), oma = c(2.2, 0.8, 0, 0), mgp = c(2, 0.6, 0))
+  NN <- c(200, 500, 1000, 2000, 4000, 10000)
+  for (s in c(1, 4, 10)) {
+    plot(NA, xlim = range(NN), ylim = c(0.55, 1.45), log = "x", xaxt = "n", bty = "l",
+         xlab = expression("Sample size" ~ italic(N)), ylab = if (s == 1) expression(MSE[f] ~ "ratio to RF") else "",
+         main = paste("SNR =", s), font.main = 1)
+    axis(1, at = NN, labels = c("200", "500", "1k", "2k", "4k", "10k"))
+    abline(h = 1, col = "grey", lty = 2)
+    for (m in M_MAIN) {
+      e <- r5[r5$method == m & r5$snr == s, ]
+      q <- tapply(e$ratio, e$N, mean); se <- tapply(e$MCSE, e$N, function(v) sqrt(sum(v^2)) / length(v))
+      x <- as.numeric(names(q))
+      arrows(x, q - 1.96 * se, x, q + 1.96 * se, angle = 90, code = 3, length = 0.02, col = G(m, "col"))
+      lines(x, q, col = G(m, "col"), lty = G(m, "lty"))
+      points(x, q, col = G(m, "col"), pch = G(m, "pch"), bg = G(m, "col"), cex = 0.7)
+    }
+  }
+  legend_bottom(M_MAIN, ncol = 6)
+}, "en_g1_ratio_N_snr.png", h = 2.7)
+```
+
+Ranking at $N = 10{,}000$ and SNR 1, and a check that $\tau = 0$ is never worse than RF on average over the 18
+combinations of $N$ and SNR:
+
+```{r ranking}
+d <- r5[r5$N == 10000 & r5$snr == 1, ]
+round(sort(tapply(d$ratio, d$method, mean)), 3)
+d0 <- r5[r5$method == "DRF_a000", ]
+c(N_SNR_combinations = length(unique(paste(d0$N, d0$snr))), max_ratio = max(tapply(d0$ratio, paste(d0$N, d0$snr), mean)))
+```
+
+### Table A1. DRF-R ($\tau = 0.1$) by function, $N$, and SNR
+
+```{r tableA1}
+FUN3 <- c("linear", "step", "mixed")
+COL9 <- paste(rep(FUN3, each = 3), "SNR", c(1, 4, 10))
+d <- r5[r5$method == "DRF_a010", ]
+tA1 <- tapply(d$ratio, list(d$N, factor(paste(d$fun, "SNR", d$snr), COL9)), mean)
+tab(tA1)
+save_tab(tA1, "TA1_DRF010_fun_N_SNR.csv")
+d[c(which.min(d$ratio), which.max(d$ratio)), c("fun", "N", "snr", "ratio")]
+```
+
+## Best nodesize (oracle)
+
+For every replication the best nodesize of each method is chosen by the smallest error and compared with RF at its
+own best nodesize.
+
+```{r oracle}
+KEY_O <- c("fun", "N", "snr", "r", "method")
+o <- pu[order(pu$MSE_f), ]
+o <- o[!duplicated(o[, KEY_O]), c(KEY_O, "nodesize", "MSE_f")]
+names(o)[6:7] <- c("nodesize_oracle", "MSE_oracle")
+orf <- o[o$method == "RF", c("fun", "N", "snr", "r", "MSE_oracle")]
+op <- merge(o[o$method != "RF", ], orf, by = c("fun", "N", "snr", "r"), suffixes = c("", "_RF"))
+op$ratio <- op$MSE_oracle / op$MSE_oracle_RF
+oracle <- do.call(rbind, lapply(split(op, op[, c("fun", "N", "snr", "method")], drop = TRUE), function(d)
+  data.frame(d[1, c("fun", "N", "snr", "method")], ratio = mean(d$ratio),
+             p = wilcox.test(d$MSE_oracle, d$MSE_oracle_RF, paired = TRUE, exact = FALSE)$p.value)))
+oracle$p_holm <- ave(oracle$p, oracle$method, FUN = function(p) p.adjust(p, "holm"))
+oracle$status <- with(oracle, ifelse(p_holm >= 0.05, "not different", ifelse(ratio < 1, "smaller", "larger")))
+save_tab(oracle, "oracle_ratio_to_RF_per_condition.csv", row.names = FALSE)
+```
+
+### Table 5. Oracle ratio by SNR
+
+```{r table5}
+tab5 <- t(sapply(M_MAIN, function(m) {
+  d <- oracle[oracle$method == m, ]
+  c(round(tapply(d$ratio, d$snr, mean), 3),
+    significant = sprintf("%d/%d", sum(d$status == "smaller"), sum(d$status == "larger")))
+}))
+rownames(tab5) <- LAB[M_MAIN]; colnames(tab5)[1:3] <- paste("SNR", c(1, 4, 10))
+tab(tab5)
+save_tab(tab5, "T5_oracle_SNR.csv")
+chosen <- table(o$method, factor(o$nodesize_oracle, NS))
+round(100 * prop.table(chosen, 1), 1)
+round(100 * (chosen[, "ns5"] + chosen[, "ns2"]) / rowSums(chosen), 1)
+```
+
+### Table 6. Oracle ratio by function and SNR
+
+```{r table6}
+M6 <- c("ET_p", "DRF_a000", "DRF_a010", "DRF_a020")
+d <- oracle[oracle$method %in% M6, ]
+tab6 <- tapply(d$ratio, list(paste(d$fun, "SNR", d$snr), d$method), mean)[COL9, M6]
+colnames(tab6) <- LAB[colnames(tab6)]
+tab(tab6)
+save_tab(tab6, "T6_oracle_fun_SNR.csv")
+for (m in c("ET_p", "DRF_a000")) {
+  d <- oracle[oracle$method == m, ]
+  cat("\nOracle ratio of", LAB[m], "by N x SNR\n"); print(round(tapply(d$ratio, d[, c("N", "snr")], mean), 3))
+}
+```
+
+## Bias and variance
+
+**Input:** `bias_variance.csv` and `bias_variance_ETp.csv`: squared bias and variance at the 300 fixed points over
+100 replications (direction 1).
+
+### Table 7. Squared bias, variance, and MSE (nodesize 5)
+
+```{r table7}
+bv <- rbind(read.csv(file.path(SIM_DIR, "bias_variance.csv")), read.csv(file.path(SIM_DIR, "bias_variance_ETp.csv")))
+b5 <- aggregate(cbind(bias2, variance, MSE0) ~ method + snr, data = bv[bv$nodesize == "ns5", ], FUN = mean)
+ORD7 <- c("RF", "DRF_a000", "DRF_a005", "DRF_a010", "DRF_a020", "RF_TB", "ET_p")
+tab7 <- do.call(cbind, lapply(c(1, 4, 10), function(s) {
+  e <- b5[b5$snr == s, ]; rownames(e) <- e$method
+  setNames(e[ORD7, c("bias2", "variance", "MSE0")], paste0("SNR ", s, ": ", c("bias2", "variance", "MSE")))
+}))
+rownames(tab7) <- LAB[ORD7]
+tab(tab7, digits = 4)
+save_tab(tab7, "T7_bias_variance_ns5.csv")
+```
+
+### Figure 2. Bias–variance plane
+
+```{r figure2, fig.height = 2.8}
+show_fig(function() {
+  par(mfrow = c(1, 3), mar = c(3.2, 3.2, 1.6, 0.4), oma = c(3, 0.8, 0, 0), mgp = c(2, 0.6, 0))
+  fam <- c("DRF_a000", "DRF_a005", "DRF_a010", "DRF_a020", "RF_TB")
+  for (s in c(1, 4, 10)) {
+    e <- b5[b5$snr == s & b5$method != "ET", ]; rownames(e) <- e$method
+    plot(NA, xlim = c(min(e$bias2) * 0.9, max(e$bias2) * 1.08), ylim = c(min(e$variance) * 0.85, max(e$variance) * 1.1),
+         bty = "l", xlab = "Squared bias", ylab = if (s == 1) "Variance" else "", main = paste("SNR =", s), font.main = 1)
+    xs <- seq(0, 0.2, length.out = 50)
+    lines(xs, e["RF", "MSE0"] - xs, col = G("RF", "col"), lty = 3)
+    lines(e[fam, "bias2"], e[fam, "variance"], col = "#999999")
+    for (m in c(M_MAIN, "RF")) points(e[m, "bias2"], e[m, "variance"], col = G(m, "col"), pch = G(m, "pch"),
+                                      bg = G(m, "col"), cex = if (m == "RF") 1.3 else 0.9)
+  }
+  legend_bottom(c(M_MAIN, "RF"), ncol = 4, lines = FALSE)
+}, "en_g2_bias_var.png", h = 2.8)
+```
+
+## Number of trees and tree-level properties
+
+Theorem 3.1 of Scornet (2017) gives Equation (17): $\mathrm{MSE}_f(B) - \mathrm{MSE}_f(200) = \bar V (1/B - 1/200)$.
+It is checked by regressing the observed difference on $\bar V (1/B - 1/200)$ without intercept, per condition.
+
+```{r scornet}
+cB <- paste0("MSE_B", B_GRID)
+curve_c <- aggregate(pu[, c(cB, "var_tree", "rho_tree", "train_ratio", "leaves", "seconds")],
+                     by = pu[, c(FACTORS, "method")], FUN = mean)
+theory <- do.call(rbind, lapply(seq_len(nrow(curve_c)), function(i) {
+  emp <- unlist(curve_c[i, cB]) - curve_c$MSE_B200[i]
+  th  <- curve_c$var_tree[i] * (1 / B_GRID - 1 / 200)
+  s <- B_GRID < 200
+  m <- lm(emp[s] ~ 0 + th[s])
+  data.frame(curve_c[i, c(FACTORS, "method")], slope = unname(coef(m)), R2 = summary(m)$r.squared)
+}))
+save_tab(theory, "check_Eq17_per_condition.csv", row.names = FALSE)
+u <- theory[theory$method != "ET_p", ]
+c(round(quantile(u$slope, c(0.05, 0.95)), 3), R2_min = round(min(u$R2), 4))
+```
+
+### Table 8. Tree-level properties (nodesize 5, median over 54 conditions)
+
+```{r table8}
+k5 <- merge(curve_c[curve_c$nodesize == "ns5", ], theory[theory$nodesize == "ns5", ], by = c(FACTORS, "method"))
+rfk <- k5[k5$method == "RF", c("fun", "N", "snr", "var_tree", "leaves", "seconds")]
+k5 <- merge(k5, rfk, by = c("fun", "N", "snr"), suffixes = c("", "_RF"))
+tab8 <- t(sapply(ORD7, function(m) {
+  d <- k5[k5$method == m, ]
+  c(slope = median(d$slope), V_relative = median(d$var_tree / d$var_tree_RF), rho = median(d$rho_tree),
+    leaves_relative = median(d$leaves / d$leaves_RF), train_error_over_sigma2 = median(d$train_ratio),
+    time_relative = median(d$seconds / d$seconds_RF))
+}))
+rownames(tab8) <- LAB[ORD7]
+tab(tab8)
+save_tab(tab8, "T8_tree_properties_ns5.csv")
+```
+
+Means over replications per condition, used by Figures 3, S1, and S2 (ET with $m = 3$ excluded):
+
+```{r g-means}
+gm <- aggregate(pu[pu$method != "ET", c(cB, "var_tree", "MSE_f")],
+                by = pu[pu$method != "ET", c("fun", "N", "snr", "nodesize", "method", "n_train")], FUN = mean)
+FUN_T <- c(linear = "linear", step = "step", mixed = "mixed")
+NS_T  <- c(ns5 = "nodesize 5", ns10 = "nodesize 10% of n")
+M4    <- c("RF", "DRF_a000", "DRF_a010", "RF_TB")
+STYLE3 <- STYLE; STYLE3$lty[STYLE3$method == "RF_TB"] <- 3
+```
+
+### Figure 3. Error versus number of trees ($N = 1000$, SNR 4)
+
+Points: observed $\mathrm{MSE}_f(B)$; lines: Equation (17).
+
+```{r figure3, fig.height = 4.9}
+show_fig(function() {
+  par(mfrow = c(2, 3), mar = c(3.2, 3.2, 1.6, 0.4), oma = c(2, 0.8, 0, 0), mgp = c(2, 0.6, 0))
+  bb <- exp(seq(0, log(200), length.out = 200)); k <- 0
+  for (n in names(NS_T)) for (f in names(FUN_T)) {
+    k <- k + 1
+    e <- gm[gm$N == 1000 & gm$snr == 4 & gm$nodesize == n & gm$fun == f & gm$method %in% M4, ]; rownames(e) <- e$method
+    plot(NA, xlim = c(1, 200), ylim = c(0, max(e[, cB]) * 1.05), log = "x", xaxt = "n", bty = "l",
+         xlab = if (n == "ns10") expression("Number of trees" ~ italic(B)) else "",
+         ylab = if (f == "linear") expression(MSE[f]) else "",
+         main = sprintf("(%s) %s, %s", letters[k], FUN_T[f], NS_T[n]), font.main = 1)
+    axis(1, at = c(1, 2, 5, 10, 20, 50, 200))
+    for (m in M4) {
+      lines(bb, e[m, "MSE_B200"] + e[m, "var_tree"] * (1 / bb - 1 / 200), col = G(m, "col", STYLE3), lty = G(m, "lty", STYLE3))
+      points(B_GRID, unlist(e[m, cB]), col = G(m, "col"), pch = G(m, "pch"), bg = G(m, "col"), cex = if (m == "RF") 1.1 else 0.8)
+    }
+  }
+  legend_bottom(M4, ncol = 4, s = STYLE3)
+}, "en_g3_trees.png", h = 4.9)
+```
+
+### Figure S1. Check of Equation (17) and between-tree variance
+
+```{r figureS1, fig.height = 3}
+show_fig(function() {
+  layout(matrix(1:2, 1), widths = c(1.1, 1))
+  par(mar = c(3.4, 3.4, 1.6, 0.6), mgp = c(2.1, 0.6, 0))
+  plot(NA, xlim = c(1e-4, 10), ylim = c(1e-4, 10), log = "xy", bty = "l",
+       xlab = expression("Difference by Eq. (17), " * bar(V) * (1/B - 1/200)),
+       ylab = expression("Observed " * MSE[f] * "(" * B * ")" - MSE[f] * "(200)"),
+       main = "(a) Check of Equation (17)", font.main = 1)
+  for (m in c(M_MAIN, "RF")) {
+    e <- gm[gm$method == m, ]
+    for (bk in c(1, 2, 5, 10, 20, 50)) {
+      x <- e$var_tree * (1 / bk - 1 / 200); y <- e[[paste0("MSE_B", bk)]] - e$MSE_B200
+      ok <- x > 0 & y > 0
+      points(x[ok], y[ok], pch = 16, cex = 0.25, col = adjustcolor(G(m, "col"), 0.35))
+    }
+  }
+  abline(0, 1)
+  legend("topleft", legend = pml(c(M_MAIN, "RF")), col = sapply(c(M_MAIN, "RF"), G, "col"), pch = 16, bty = "n", cex = 0.7)
+  h <- gm[gm$nodesize == "ns5", ]; rf <- h[h$method == "RF", ]; key <- function(z) paste(z$fun, z$N, z$snr)
+  rel <- lapply(M_MAIN, function(m) { z <- h[h$method == m, ]; z$var_tree / rf$var_tree[match(key(z), key(rf))] })
+  boxplot(rel, col = adjustcolor(sapply(M_MAIN, G, "col"), 0.7), names = rep("", length(M_MAIN)), outcex = 0.4,
+          ylab = expression(bar(V) ~ "relative to RF"), main = "(b) Between-tree variance, nodesize 5", font.main = 1)
+  abline(h = 1, col = "grey", lty = 2)
+  text(seq_along(M_MAIN), par("usr")[3] - 0.03 * diff(par("usr")[3:4]), srt = 30, adj = 1, xpd = NA, cex = 0.8,
+       labels = pml(M_MAIN))
+}, "en_s1_check.png", h = 3)
+```
+
+### Figure S2. Error versus training sample size (SNR 4)
+
+```{r figureS2, fig.height = 4.9}
+show_fig(function() {
+  par(mfrow = c(2, 3), mar = c(3.2, 3.2, 1.6, 0.4), oma = c(2, 0.8, 0, 0), mgp = c(2, 0.6, 0))
+  nl <- c(100, 250, 500, 1000, 2000, 5000); k <- 0
+  for (n in names(NS_T)) for (f in names(FUN_T)) {
+    k <- k + 1
+    e <- gm[gm$snr == 4 & gm$nodesize == n & gm$fun == f & gm$method %in% M4, ]
+    plot(NA, xlim = range(nl), ylim = range(e$MSE_f), log = "xy", xaxt = "n", bty = "l",
+         xlab = if (n == "ns10") expression("Training sample size" ~ italic(n)) else "",
+         ylab = if (f == "linear") expression(MSE[f] ~ "(log scale)") else "",
+         main = sprintf("(%s) %s, %s", letters[k], FUN_T[f], NS_T[n]), font.main = 1)
+    axis(1, at = nl, labels = nl, las = 2, cex.axis = 0.8)
+    for (m in M4) {
+      z <- e[e$method == m, ]; z <- z[order(z$n_train), ]
+      lines(z$n_train, z$MSE_f, col = G(m, "col", STYLE3), lty = G(m, "lty", STYLE3))
+      points(z$n_train, z$MSE_f, col = G(m, "col"), pch = G(m, "pch"), bg = G(m, "col"), cex = if (m == "RF") 1.1 else 0.7)
+    }
+  }
+  legend_bottom(M4, ncol = 4, s = STYLE3)
+}, "en_s2_size.png", h = 4.9)
+```
+
+## Table 9. Analysis of variance
+
+ANOVA of the log ratio of DRF-R ($\tau = 0.1$) to RF with main effects and two-way interactions; $\eta^2$ is the
+share of the total sum of squares.
+
+```{r table9}
+pa <- pairs[pairs$method == "DRF_a010", ]
+pa[c("N", "snr")] <- lapply(pa[c("N", "snr")], factor)
+av <- summary(aov(log(ratio) ~ (fun + N + snr + nodesize)^2, data = pa))[[1]]
+eta <- data.frame(source = trimws(rownames(av)), df = av$Df, SS = av$`Sum Sq`, F = av$`F value`,
+                  eta2 = av$`Sum Sq` / sum(av$`Sum Sq`), p = av$`Pr(>F)`)
+eta <- eta[order(-eta$eta2), ]
+tab(eta, row.names = FALSE)
+save_tab(eta, "T9_anova_eta2.csv", row.names = FALSE)
+```
+
+## Note for the appendix: ET with $m = 3$
+
+```{r et-m3}
+d <- ratio[ratio$method == "ET", ]
+round(tapply(d$ratio, d$nodesize, mean)[NS], 3)
+round(tapply(d$ratio, d$fun, max), 2)
+```
+
+## Table A2. Supplement with mtry $= p$
+
+**Input:** `per_replication_mtryp.csv.gz`: RF and DRF-R ($\tau = 0$ and 0.1) with $m = p$, nodesize 5, replications
+1–50, together with RF, DRF-R, and ET ($m = p$) rows of the same replications.
+
+```{r mtryp}
+table(mp$method)
+wp <- reshape(mp[, c("fun", "N", "snr", "r", "method", "MSE_f")], idvar = c("fun", "N", "snr", "r"),
+              timevar = "method", direction = "wide")
+names(wp) <- sub("MSE_f.", "", names(wp), fixed = TRUE)
+compare <- function(a, b) {
+  out <- do.call(rbind, lapply(split(wp, wp[, c("fun", "N", "snr")], drop = TRUE), function(d)
+    data.frame(d[1, c("fun", "N", "snr")], ratio = mean(d[[a]] / d[[b]]),
+               p = wilcox.test(d[[a]], d[[b]], paired = TRUE, exact = FALSE)$p.value)))
+  out$p_holm <- p.adjust(out$p, "holm")
+  out$status <- with(out, ifelse(p_holm >= 0.05, "not different", ifelse(ratio < 1, "smaller", "larger")))
+  out
+}
+pairs_p <- list(c("RF_p", "RF"), c("DRF_a000_p", "RF_p"), c("DRF_a010_p", "RF_p"), c("ET_p", "RF_p"),
+                c("DRF_a000_p", "ET_p"), c("DRF_a000", "RF"), c("DRF_a010", "RF"))
+res_p <- lapply(pairs_p, function(ab) compare(ab[1], ab[2]))
+names(res_p) <- sapply(pairs_p, paste, collapse = " / ")
+sum_p <- t(sapply(res_p, function(h) c(mean_ratio = round(mean(h$ratio), 3), smaller = sum(h$status == "smaller"),
+                                       not_different = sum(h$status == "not different"), larger = sum(h$status == "larger"))))
+tab(sum_p)
+save_tab(sum_p, "mtryp_pair_summary.csv")
+```
+
+```{r tableA2}
+colA2 <- c("RF_p / RF", "DRF_a000_p / RF_p", "DRF_a010_p / RF_p", "ET_p / RF_p")
+tA2 <- do.call(rbind, lapply(FUN3, function(fn) {
+  val <- sapply(colA2, function(k) { h <- res_p[[k]]; h <- h[h$fun == fn, ]; sprintf("%.3f", tapply(h$ratio, h$snr, mean)) })
+  cnt <- sapply(colA2, function(k) { h <- res_p[[k]]; h <- h[h$fun == fn, ]
+                                     sprintf("(%d/%d)", sum(h$status == "smaller"), sum(h$status == "larger")) })
+  data.frame(fun = c(fn, "", "", ""), SNR = c(1, 4, 10, ""), rbind(val, cnt), check.names = FALSE, row.names = NULL)
+}))
+tab(tA2)
+save_tab(tA2, "TA2_mtryp_fun_SNR.csv", row.names = FALSE)
+h10 <- res_p[["DRF_a010_p / RF_p"]]; round(tapply(h10$ratio, h10[, c("N", "snr")], mean), 3)
+round(c(step = choose(8, 3), linear = choose(7, 3), mixed = choose(5, 3)) / choose(10, 3), 3)
+round(tapply(mp$seconds, mp$method, mean) / mean(mp$seconds[mp$method == "RF"]), 2)
+```
+
+
+# Benchmark on 35 OpenML-CTR23 datasets
+
+## Data and settings
+
+The 35 regression datasets of OpenML-CTR23 (Fischer et al. 2023) are downloaded once with
+`benchmark/download_CTR23.R` on a computer with internet access, and the folder `CTR23` is copied to the server
+(default location `data/CTR23` in this repository; another location can be given with `data_dir`). Each dataset is
+saved as `t<task_id>_<name>.rds` with elements `x`, `y`, `nama` (name), and `task_id`.
+
+```{r bm-settings}
+BM_NTREE <- 200; BM_NODESIZE <- 5; BM_K <- 5; BM_R <- 5
+BM_NMAX <- 10000; BM_LEVEL_OH <- 10; BM_SEED <- 2027
+BM_METHODS <- c("RF", "RF_SS", "RF_TB", "ET", "DRF_a000", "DRF_a005", "DRF_a010", "DRF_a020")
+BM_FILES <- list.files(DATA_BM, pattern = "^t[0-9]+_.*\\.rds$", full.names = TRUE)
+BM_HAS_DATA <- length(BM_FILES) > 0
+if (params$full_benchmark && !BM_HAS_DATA) stop("full_benchmark = TRUE but no CTR23 data in ", DATA_BM, call. = FALSE)
+c(datasets_found = length(BM_FILES))
+```
+
+## Data preparation and fitting
+
+Categorical predictors with at most 10 levels become dummy variables, others are coded as integers; constant
+predictors are dropped; datasets with more than 10,000 cases are subsampled to 10,000 with a fixed seed. Missing
+predictor values are imputed by the median of the training folds. ET here uses $m = p$.
+
+```{r bm-functions}
+NA_LEVEL <- "(hilang)"   # label of missing categories, kept as in the original run so that level order is unchanged
+bm_prepare <- function(file) {
+  d <- readRDS(file)
+  ok <- is.finite(d$y)
+  x <- d$x[ok, , drop = FALSE]; y <- d$y[ok]
+  x[] <- lapply(x, function(v) if (is.logical(v) || is.character(v)) factor(v) else v)
+  cols <- list()
+  for (nm in names(x)) {
+    v <- x[[nm]]
+    if (is.factor(v)) {
+      v <- droplevels(v)
+      if (anyNA(v)) v <- factor(ifelse(is.na(v), NA_LEVEL, as.character(v)))
+      if (nlevels(v) < 2) next
+      if (nlevels(v) <= BM_LEVEL_OH) {
+        m <- sapply(levels(v)[-1], function(l) as.numeric(v == l))
+        if (!is.matrix(m)) m <- matrix(m, ncol = nlevels(v) - 1)
+        colnames(m) <- make.names(paste(nm, levels(v)[-1], sep = "_"))
+        cols[[nm]] <- m
+      } else cols[[nm]] <- matrix(as.numeric(v), dimnames = list(NULL, make.names(nm)))
+    } else cols[[nm]] <- matrix(as.numeric(v), dimnames = list(NULL, make.names(nm)))
+  }
+  x <- do.call(cbind, cols)
+  colnames(x) <- make.unique(colnames(x))
+  x <- x[, apply(x, 2, function(v) length(unique(v[!is.na(v)])) > 1), drop = FALSE]
+  n_orig <- length(y)
+  set.seed(BM_SEED + d$task_id)
+  if (n_orig > BM_NMAX) { i <- sort(sample(n_orig, BM_NMAX)); x <- x[i, , drop = FALSE]; y <- y[i] }
+  list(name = d$nama, task_id = d$task_id, x = x, y = y, n_orig = n_orig)
+}
+bm_impute <- function(x_tr, x_te) {
+  med <- apply(x_tr, 2, median, na.rm = TRUE)
+  for (j in which(colSums(is.na(x_tr)) > 0 | colSums(is.na(x_te)) > 0)) {
+    x_tr[is.na(x_tr[, j]), j] <- med[j]; x_te[is.na(x_te[, j]), j] <- med[j]
+  }
+  list(x_tr, x_te)
+}
+bm_fit <- function(method, x, y, seed) {
+  mtry <- max(floor(ncol(x) / 3), 1)
+  set.seed(seed)
+  switch(method,
+    RF    = randomForest(x, y, ntree = BM_NTREE, mtry = mtry, nodesize = BM_NODESIZE),
+    RF_SS = randomForest(x, y, ntree = BM_NTREE, mtry = mtry, nodesize = BM_NODESIZE, replace = FALSE,
+                         sampsize = ceiling(0.632 * nrow(x))),
+    RF_TB = randomForest(x, y, ntree = BM_NTREE, mtry = mtry, nodesize = BM_NODESIZE, replace = FALSE, sampsize = nrow(x)),
+    ET    = ranger(x = as.data.frame(x), y = y, num.trees = BM_NTREE, mtry = ncol(x), min.node.size = BM_NODESIZE,
+                   splitrule = "extratrees", num.random.splits = 1, replace = FALSE, sample.fraction = 1,
+                   num.threads = 1, seed = seed),
+    { drf_set_tau(TAU[[method]]); DRF.default(x, y, ntree = BM_NTREE, mtry = mtry, nodesize = BM_NODESIZE) })
+}
+bm_predict <- function(fit, x) if (inherits(fit, "ranger"))
+  predict(fit, data = as.data.frame(x), num.threads = 1)$predictions else predict(fit, x)
+bm_one_fold <- function(file, r, k) {
+  d <- bm_prepare(file)
+  set.seed(BM_SEED + 1000 * r + d$task_id)
+  fold <- sample(rep_len(seq_len(BM_K), length(d$y)))
+  te <- which(fold == k); tr <- which(fold != k)
+  xx <- bm_impute(d$x[tr, , drop = FALSE], d$x[te, , drop = FALSE])
+  do.call(rbind, lapply(BM_METHODS, function(m) {
+    t0 <- Sys.time()
+    fit <- bm_fit(m, xx[[1]], d$y[tr], BM_SEED + 1e5 * r + 1e3 * k + d$task_id)
+    sec <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+    pr <- bm_predict(fit, xx[[2]])
+    data.frame(task_id = d$task_id, name = d$name, n = length(d$y), n_orig = d$n_orig, p = ncol(d$x), r = r, k = k,
+               n_train = length(tr), n_test = length(te), method = m, MSE = mean((d$y[te] - pr)^2),
+               R2 = 1 - mean((d$y[te] - pr)^2) / mean((d$y[te] - mean(d$y[te]))^2), seconds = sec)
+  }))
+}
+```
+
+## One fold, step by step
+
+The smallest dataset, cross-validation repetition 1, fold 1 (runs only when the CTR23 data are present).
+
+```{r bm-demo, eval = BM_HAS_DATA}
+size_bm <- sapply(BM_FILES, function(b) { d <- readRDS(b); length(d$y) * ncol(d$x) })
+f_small <- BM_FILES[which.min(size_bm)]
+dk <- bm_prepare(f_small)
+c(name = dk$name, task_id = dk$task_id, n = length(dk$y), p = ncol(dk$x))
+round(head(cbind(dk$x[, 1:min(5, ncol(dk$x))], y = dk$y)), 3)
+fold1 <- bm_one_fold(f_small, r = 1, k = 1)
+fold1$ratio_to_RF <- fold1$MSE / fold1$MSE[fold1$method == "RF"]
+tab(fold1[, c("method", "MSE", "R2", "ratio_to_RF", "seconds")], digits = 4)
+save_tab(fold1, "demo_benchmark_one_fold.csv", row.names = FALSE)
+```
+
+```{r bm-nodata, eval = !BM_HAS_DATA, echo = FALSE}
+cat("CTR23 data not found in", DATA_BM, "- the one-fold demo is skipped; results are read from", BM_DIR, "\n")
+```
+
+## Full benchmark
+
+Runs only when `full_benchmark: true`: 875 tasks (35 datasets × 5 repetitions × 5 folds), one `.rds` file per task in
+`output/benchmark/cv`.
+
+```{r bm-full, eval = params$full_benchmark}
+CV_DIR <- file.path(BM_DIR, "cv"); dir.create(CV_DIR, recursive = TRUE, showWarnings = FALSE)
+cv_file <- function(tid, r, k) file.path(CV_DIR, sprintf("t%d_r%d_k%d.rds", tid, r, k))
+run_fold <- function(j, tasks) {
+  if (file.exists(cv_file(tasks$tid[j], tasks$r[j], tasks$k[j]))) return(NULL)
+  res <- tryCatch(bm_one_fold(tasks$file[j], tasks$r[j], tasks$k[j]), error = function(e) e)
+  if (inherits(res, "error")) return(sprintf("FAILED t%d r%d k%d: %s", tasks$tid[j], tasks$r[j], tasks$k[j], conditionMessage(res)))
+  saveRDS(res, cv_file(tasks$tid[j], tasks$r[j], tasks$k[j])); "done"
+}
+info_bm <- do.call(rbind, lapply(BM_FILES, function(b) { d <- bm_prepare(b)
+  data.frame(task_id = d$task_id, name = d$name, n_orig = d$n_orig, n = length(d$y), p = ncol(d$x)) }))
+write.csv(info_bm, file.path(BM_DIR, "dataset_info.csv"), row.names = FALSE)
+tid <- as.integer(sub("^t([0-9]+)_.*", "\\1", basename(BM_FILES)))
+tasks <- expand.grid(k = seq_len(BM_K), r = seq_len(BM_R), i = seq_along(BM_FILES))
+tasks$file <- BM_FILES[tasks$i]; tasks$tid <- tid[tasks$i]
+tasks <- tasks[order(-(info_bm$n * info_bm$p)[match(tasks$tid, info_bm$task_id)]), ]
+tasks <- tasks[!file.exists(cv_file(tasks$tid, tasks$r, tasks$k)), ]
+cat(sprintf("Tasks: %d; still to run: %d\n", length(BM_FILES) * BM_K * BM_R, nrow(tasks)))
+if (nrow(tasks)) {
+  cl <- start_workers(params$cores, c("TAU", "BM_NTREE", "BM_NODESIZE", "BM_K", "BM_NMAX", "BM_LEVEL_OH", "BM_SEED",
+                                      "BM_METHODS", "NA_LEVEL", "bm_prepare", "bm_impute", "bm_fit", "bm_predict",
+                                      "bm_one_fold", "cv_file"))
+  log <- tryCatch(parallel::parLapplyLB(cl, seq_len(nrow(tasks)), run_fold, tasks = tasks),
+                  finally = parallel::stopCluster(cl))
+  failed <- grep("^FAILED", unlist(log), value = TRUE)
+  if (length(failed)) writeLines(failed, file.path(BM_DIR, "failed_tasks.txt"))
+}
+Hf <- do.call(rbind, lapply(list.files(CV_DIR, pattern = "\\.rds$", full.names = TRUE), readRDS))
+complete <- names(which(table(Hf$task_id) == BM_K * BM_R * length(BM_METHODS)))
+write_gz(Hf[Hf$task_id %in% complete, ], file.path(BM_DIR, "per_fold.csv.gz"))
+```
+
+**Input:** `per_fold.csv.gz` from `r BM_DIR`. Reproducibility check of the live fold against the stored file:
+
+```{r bm-read}
+H <- read.csv(file.path(BM_DIR, "per_fold.csv.gz"))
+c(datasets = length(unique(H$task_id)), rows = nrow(H))
+```
+
+```{r bm-check, eval = BM_HAS_DATA}
+match_bm <- merge(fold1[, c("method", "MSE")], H[H$task_id == dk$task_id & H$r == 1 & H$k == 1, c("method", "MSE")],
+                  by = "method", suffixes = c("_live", "_stored"))
+match_bm$difference <- match_bm$MSE_live - match_bm$MSE_stored
+tab(match_bm, digits = 6)
+```
+
+## Corrected $t$ test per dataset
+
+The difference in error between each method and RF over the $J = 25$ evaluations is tested with the corrected
+resampled $t$ test of Nadeau and Bengio (2003), $n_{\text{test}}/n_{\text{train}} = 1/4$.
+
+```{r per-dataset}
+J <- BM_K * BM_R; rho_nb <- 1 / (BM_K - 1)
+nb_test <- function(e, f) {
+  s <- e - f
+  if (var(s) == 0) return(NA)
+  2 * pt(-abs(mean(s) / sqrt((1 / J + rho_nb) * var(s))), J - 1)
+}
+per_data <- do.call(rbind, lapply(split(H, H$task_id), function(d) {
+  rf <- d[d$method == "RF", ]; rf <- rf[order(rf$r, rf$k), ]
+  do.call(rbind, lapply(BM_METHODS, function(m) {
+    e <- d[d$method == m, ]; e <- e[order(e$r, e$k), ]
+    data.frame(name = d$name[1], n = d$n[1], p = d$p[1], method = m, MSE = mean(e$MSE), R2 = mean(e$R2),
+               seconds = mean(e$seconds), ratio = mean(e$MSE) / mean(rf$MSE),
+               p_nb = if (m == "RF") NA else nb_test(e$MSE, rf$MSE))
+  }))
+}))
+per_data$status <- with(per_data, ifelse(is.na(p_nb) | p_nb >= 0.05, "tie", ifelse(ratio < 1, "win", "loss")))
+save_tab(per_data, "benchmark_per_dataset.csv", row.names = FALSE)
+info <- per_data[per_data$method == "RF", c("name", "n", "p", "R2")]
+tab(info[order(info$R2), ], row.names = FALSE)
+```
+
+## Table 10. Summary across datasets
+
+```{r table10}
+M <- as.matrix(unclass(xtabs(MSE ~ name + method, per_data)))[, BM_METHODS]
+mean_rank <- colMeans(t(apply(M, 1, rank)))
+friedman.test(M)
+time_med <- tapply(per_data$seconds, per_data$method, median)
+across <- do.call(rbind, lapply(setdiff(BM_METHODS, "RF"), function(m) {
+  d <- per_data[per_data$method == m, ]
+  data.frame(method = if (m == "ET") "ET (m=p)" else LAB[[m]], geometric_mean = exp(mean(log(d$ratio))), median = median(d$ratio),
+             win_tie_loss = sprintf("%d/%d/%d", sum(d$status == "win"), sum(d$status == "tie"), sum(d$status == "loss")),
+             p_wilcoxon = wilcox.test(log(d$ratio), mu = 0, exact = FALSE)$p.value,
+             mean_rank = mean_rank[[m]], time_relative = time_med[[m]] / time_med[["RF"]])
+}))
+across$p_holm <- p.adjust(across$p_wilcoxon, "holm")
+tab10 <- across[order(across$mean_rank), c("method", "geometric_mean", "median", "win_tie_loss", "p_holm", "mean_rank", "time_relative")]
+tab(transform(tab10, p_holm = format.pval(p_holm, digits = 2, eps = 0.001)), row.names = FALSE)
+c(mean_rank_RF = round(mean_rank[["RF"]], 2))
+save_tab(tab10, "T10_benchmark_across_datasets.csv", row.names = FALSE)
+```
+
+## Figure 4. Ratio per dataset
+
+Datasets ordered by the $R^2$ of RF (in brackets).
+
+```{r figure4, fig.height = 6.4}
+r2 <- info[order(info$R2), c("name", "R2")]
+yy <- seq_len(nrow(r2)) - 1
+pick <- function(m) { z <- per_data[per_data$method == m, ]; z[match(r2$name, z$name), ] }
+et <- pick("ET"); nb <- pick("RF_TB"); dr <- pick("DRF_a010")
+show_fig(function() {
+  par(mar = c(3.4, 12, 0.6, 0.6), mgp = c(2.1, 0.6, 0))
+  plot(NA, xlim = range(c(et$ratio, nb$ratio, dr$ratio, 0.25, 1.25)), ylim = c(-1, nrow(r2)), log = "x",
+       yaxt = "n", xaxt = "n", bty = "l", xlab = "PMSE ratio to RF (log scale)", ylab = "")
+  axis(1, at = c(0.25, 0.5, 0.75, 1, 1.25), labels = c("0.25", "0.5", "0.75", "1", "1.25"))
+  axis(2, at = yy, labels = sprintf("%s (%.2f)", r2$name, r2$R2), las = 1, cex.axis = 0.85, tick = FALSE)
+  abline(v = 1, col = "grey", lty = 2)
+  points(et$ratio, yy, pch = 4, col = "#CC79A7", lwd = 1.4)
+  points(nb$ratio, yy, pch = 25, col = "#333333", bg = "#333333", cex = 0.8)
+  st <- list(win = c("#009E73", "#009E73"), tie = c("#009E73", "white"), loss = c("#D55E00", "#D55E00"))
+  for (s in names(st)) { k <- dr$status == s; points(dr$ratio[k], yy[k], pch = 23, col = st[[s]][1], bg = st[[s]][2], cex = 1.1, lwd = 1.2) }
+  legend("bottomleft", bty = "n", cex = 0.85,
+         legend = c(expression("ET (" * m == p * ")"), "RF-NB", expression("DRF-R" ~ tau == 0.1 * ": significantly better"),
+                    expression("DRF-R" ~ tau == 0.1 * ": not different"), expression("DRF-R" ~ tau == 0.1 * ": significantly worse")),
+         pch = c(4, 25, 23, 23, 23), col = c("#CC79A7", "#333333", "#009E73", "#009E73", "#D55E00"),
+         pt.bg = c(NA, "#333333", "#009E73", "white", "#D55E00"))
+}, "en_g4_benchmark.png", h = 6.4)
+```
+
+## Other numbers in the text
+
+```{r text-numbers}
+lost <- per_data[per_data$method == "DRF_a010" & per_data$status == "loss", c("name", "ratio")]
+lost$R2_RF <- info$R2[match(lost$name, info$name)]; lost
+med <- median(info$R2); c(median_R2_RF = round(med, 3), equivalent_SNR = round(med / (1 - med), 2))
+c(datasets_with_more_than_1000_training_cases = sum(info$n * 0.8 > 1000))
+compare_bm <- function(a, b) t(sapply(split(H, H$task_id), function(d) {
+  e <- d[d$method == a, ]; e <- e[order(e$r, e$k), ]; f <- d[d$method == b, ]; f <- f[order(f$r, f$k), ]
+  c(ratio = mean(e$MSE) / mean(f$MSE), p = nb_test(e$MSE, f$MSE))
+}))
+for (ab in list(c("DRF_a010", "RF_TB"), c("ET", "DRF_a010"))) {
+  b <- compare_bm(ab[1], ab[2])
+  st <- ifelse(is.na(b[, "p"]) | b[, "p"] >= 0.05, "tie", ifelse(b[, "ratio"] < 1, "win", "loss"))
+  cat(ab[1], "vs", ab[2], ": geometric mean ratio", round(exp(mean(log(b[, "ratio"]))), 3), "\n"); print(table(st))
+}
+e <- per_data[per_data$method == "ET", c("name", "ratio", "status")]
+rbind(head(e[order(e$ratio), ], 3), head(e[e$status == "loss", ][order(-e$ratio[e$status == "loss"]), ], 2))
+```
+
+
+# Export, session information, and reproducibility
+
+All tables are saved as CSV in `output/tables` and all figures as 300 dpi PNG in `output/figures`. The chunk below
+collects the main tables in one Excel workbook (if openxlsx is installed) and saves the R session information,
+MD5 checksums of the code and input files, and the run time.
+
+```{r export}
+main_tables <- Filter(Negate(is.null), list(
+  T2a_Stage1 = stage1, T2b_Stage2 = stage2, T2c_Stage3 = stage3, T2d_Trees = as.data.frame(trees3),
+  T3_Nodesize = as.data.frame(tab3), T4_N_SNR = as.data.frame(tab4), T5_Oracle = as.data.frame(tab5),
+  T6_Oracle_fun = as.data.frame(tab6), T7_BiasVariance = tab7, T8_TreeProperties = as.data.frame(tab8),
+  T9_ANOVA = eta, T10_Benchmark = tab10, TA1 = as.data.frame(tA1), TA2 = tA2, Benchmark_per_dataset = per_data))
+if (has_openxlsx) {
+  openxlsx::write.xlsx(main_tables, file.path(TAB_DIR, "DRF-R_results.xlsx"), rowNames = TRUE, overwrite = TRUE)
+} else message("openxlsx not installed; the workbook is skipped, all CSV files are saved.")
+writeLines(capture.output(sessionInfo()), file.path(OUT_DIR, "sessionInfo.txt"))
+inputs <- c(list.files(file.path(REPO, "src"), recursive = TRUE, full.names = TRUE), file.path(REPO, "R", "drf_r.R"),
+            list.files(SIM_DIR, pattern = "\\.(csv|gz)$", full.names = TRUE),
+            list.files(BM_DIR, pattern = "\\.(csv|gz)$", full.names = TRUE))
+md5 <- tools::md5sum(inputs)
+write.csv(data.frame(file = sub(paste0(REPO, "/"), "", names(md5), fixed = TRUE), md5 = unname(md5)),
+          file.path(OUT_DIR, "MD5_inputs.csv"), row.names = FALSE)
+minutes <- round(as.numeric(difftime(Sys.time(), T_START, units = "mins")), 1)
+writeLines(paste("Run time (minutes):", minutes), file.path(OUT_DIR, "run_time.txt"))
+cat("Output saved in:", OUT_DIR, "\nRun time:", minutes, "minutes\n")
+list.files(OUT_DIR, recursive = TRUE)
+```
+
+**Downloading the output to a laptop:** in RStudio Server, panel *Files* → `output` → tick all files →
+*More* → *Export*.
+
+# Interpretation notes and limitations
+
+- **Ratio to RF** below 1 means a smaller error than RF on the same data and halves. Significance uses the paired
+  Wilcoxon test with Holm adjustment per method; a ratio without a significant status is not read as a difference.
+- **Oracle** compares each method at its best nodesize; it shows the performance if nodesize were tuned, not a
+  procedure available in practice.
+- **Bias–variance** is computed at 300 fixed points; squared bias plus variance approximates the fixed-point MSE,
+  not the error on the test halves.
+- **The approximation $\psi(n;\tau,k)$** is heuristic and assumes balanced splits; the empirical share of bootstrapped
+  levels can be slightly smaller.
+- **Benchmark:** the corrected $t$ test decides the status per dataset; the Friedman test is only a global test.
+- **Reproducibility:** results depend on the random-number streams of R, randomForest, and ranger. With other
+  versions of these packages the numbers can differ slightly; the versions used are in `output/sessionInfo.txt`.
+- **Limitations of the design:** $p = 10$ predictors with 2–5 active; mtry $= 3$ except ET ($m = p$) and Table A2;
+  no method is tuned (nodesize is compared through the oracle).
+
+# References
+
+- Breiman, L. (2001). Random forests. *Machine Learning*, 45(1), 5–32.
+- Fischer, S. F., Harutyunyan, L., Feurer, M., & Bischl, B. (2023). OpenML-CTR23 – A curated tabular regression
+  benchmarking suite. *AutoML Conference 2023 (Workshop)*.
+- Geurts, P., Ernst, D., & Wehenkel, L. (2006). Extremely randomized trees. *Machine Learning*, 63(1), 3–42.
+- Han, S., Kim, H., & Lee, Y.-S. (2020). Double random forest. *Machine Learning*, 109(8), 1569–1586.
+- Nadeau, C., & Bengio, Y. (2003). Inference for the generalization error. *Machine Learning*, 52(3), 239–281.
+- Scornet, E. (2017). Tuning parameters in random forests. *ESAIM: Proceedings and Surveys*, 60, 144–162.

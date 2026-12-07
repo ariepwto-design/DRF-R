@@ -1,0 +1,48 @@
+== kajian_DRF_regresi_v3 versi 2026-12-03a ==
+using C compiler: ‘gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0’
+using Fortran compiler: ‘GNU Fortran (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0’
+gcc -std=gnu2x -I"/usr/share/R/include" -DNDEBUG -DCalloc=R_Calloc -DFree=R_Free -DRealloc=R_Realloc      -fpic  -g -O2 -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -ffile-prefix-map=/build/r-base-wwoKA3/r-base-4.5.1=. -fstack-protector-strong -fstack-clash-protection -Wformat -Werror=format-security -fcf-protection -fdebug-prefix-map=/build/r-base-wwoKA3/r-base-4.5.1=/usr/src/r-base-4.5.1-1.2404.0 -Wdate-time -D_FORTIFY_SOURCE=3  -c classTree.c -o classTree.o
+gcc -std=gnu2x -I"/usr/share/R/include" -DNDEBUG -DCalloc=R_Calloc -DFree=R_Free -DRealloc=R_Realloc      -fpic  -g -O2 -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -ffile-prefix-map=/build/r-base-wwoKA3/r-base-4.5.1=. -fstack-protector-strong -fstack-clash-protection -Wformat -Werror=format-security -fcf-protection -fdebug-prefix-map=/build/r-base-wwoKA3/r-base-4.5.1=/usr/src/r-base-4.5.1-1.2404.0 -Wdate-time -D_FORTIFY_SOURCE=3  -c regrf_drf.c -o regrf_drf.o
+gcc -std=gnu2x -I"/usr/share/R/include" -DNDEBUG -DCalloc=R_Calloc -DFree=R_Free -DRealloc=R_Realloc      -fpic  -g -O2 -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -ffile-prefix-map=/build/r-base-wwoKA3/r-base-4.5.1=. -fstack-protector-strong -fstack-clash-protection -Wformat -Werror=format-security -fcf-protection -fdebug-prefix-map=/build/r-base-wwoKA3/r-base-4.5.1=/usr/src/r-base-4.5.1-1.2404.0 -Wdate-time -D_FORTIFY_SOURCE=3  -c regTree_drf.c -o regTree_drf.o
+gcc -std=gnu2x -I"/usr/share/R/include" -DNDEBUG -DCalloc=R_Calloc -DFree=R_Free -DRealloc=R_Realloc      -fpic  -g -O2 -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -ffile-prefix-map=/build/r-base-wwoKA3/r-base-4.5.1=. -fstack-protector-strong -fstack-clash-protection -Wformat -Werror=format-security -fcf-protection -fdebug-prefix-map=/build/r-base-wwoKA3/r-base-4.5.1=/usr/src/r-base-4.5.1-1.2404.0 -Wdate-time -D_FORTIFY_SOURCE=3  -c rf.c -o rf.o
+gfortran  -fpic  -g -O2 -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -ffile-prefix-map=/build/r-base-wwoKA3/r-base-4.5.1=. -fstack-protector-strong -fstack-clash-protection -fcf-protection -fdebug-prefix-map=/build/r-base-wwoKA3/r-base-4.5.1=/usr/src/r-base-4.5.1-1.2404.0  -c rfsub_drf.f -o rfsub_drf.o
+gcc -std=gnu2x -I"/usr/share/R/include" -DNDEBUG -DCalloc=R_Calloc -DFree=R_Free -DRealloc=R_Realloc      -fpic  -g -O2 -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -ffile-prefix-map=/build/r-base-wwoKA3/r-base-4.5.1=. -fstack-protector-strong -fstack-clash-protection -Wformat -Werror=format-security -fcf-protection -fdebug-prefix-map=/build/r-base-wwoKA3/r-base-4.5.1=/usr/src/r-base-4.5.1-1.2404.0 -Wdate-time -D_FORTIFY_SOURCE=3  -c rfutils.c -o rfutils.o
+gcc -std=gnu2x -shared -L/usr/lib/R/lib -Wl,-Bsymbolic-functions -flto=auto -ffat-lto-objects -Wl,-z,relro -o DRFreg3.so classTree.o regrf_drf.o regTree_drf.o rf.o rfsub_drf.o rfutils.o -lgfortran -lm -lquadmath -L/usr/lib/R/lib -lR
+DRF regresi siap. DLL: /home/g1601231005/3-DRF/DRF3/src/DRFreg3.so
+Uji 1 (ambang 0,1 = DRFreg.so lama): selisih maks 0.00e+00
+Uji 2 (ambang > 1, mtry = p setara RF tanpa bootstrap): selisih maks 1.26e+00
+Uji 3 (ambang 0 mengacak pohon): selisih maks terhadap Uji 2 1.71e+00
+Uji kode v3 lolos.
+Tugas: 5400; belum selesai: 5400
+Uji satu tugas (N = 1.000)...
+d07 r001 selesai 
+     metode nodesize MSE_B200   daun   detik
+1  DRF_a000     ns10  0.08496  19.77 0.15322
+2  DRF_a005     ns10  0.08496  19.77 0.15177
+3  DRF_a010     ns10  0.08496  19.77 0.15379
+4  DRF_a020     ns10  0.08350  19.96 0.14878
+5        ET     ns10  0.11356  18.77 0.08288
+6        RF     ns10  0.08015  20.13 0.14331
+7     RF_TB     ns10  0.09123  19.94 0.14257
+8  DRF_a000      ns2  0.06471  91.89 0.26421
+9  DRF_a005      ns2  0.06805  95.73 0.25613
+10 DRF_a010      ns2  0.06461  97.07 0.26810
+11 DRF_a020      ns2  0.06987  97.87 0.26512
+12       ET      ns2  0.06514  89.72 0.14043
+13       RF      ns2  0.06710  95.47 0.25190
+14    RF_TB      ns2  0.08137  98.34 0.25222
+15 DRF_a000      ns5  0.06505 164.49 0.39576
+16 DRF_a005      ns5  0.06697 172.49 0.34163
+17 DRF_a010      ns5  0.06992 173.53 0.34008
+18 DRF_a020      ns5  0.06950 173.76 0.33122
+19       ET      ns5  0.06146 165.36 0.17673
+20       RF      ns5  0.06573 168.77 0.30908
+21    RF_TB      ns5  0.08560 173.77 0.32180
+22 DRF_a000     ns5p  0.07035  40.05 0.19527
+23 DRF_a005     ns5p  0.07035  40.05 0.18912
+24 DRF_a010     ns5p  0.06955  40.86 0.19436
+25 DRF_a020     ns5p  0.06916  40.73 0.18772
+26       ET     ns5p  0.08570  37.35 0.10273
+27       RF     ns5p  0.06921  40.90 0.19014
+28    RF_TB     ns5p  0.07847  41.80 0.25801
+Menjalankan 5399 tugas dengan 24 inti...

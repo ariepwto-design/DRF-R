@@ -1,0 +1,1719 @@
+---
+title: "Kajian 1 — Double Random Forest untuk Regresi (DRF-R)"
+author: "Arie"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    number_sections: true
+    code_folding: show
+    theme: cosmo
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(comment = "##", fig.align = "center", fig.width = 8, fig.height = 4.5,
+                      message = FALSE, warning = TRUE)
+options(width = 120)
+```
+
+<div style="border:1px solid #2c7be5; border-radius:6px; padding:12px 16px; background:#f3f8ff; margin-bottom:16px;">
+**Rancangan penelitian:** Double random forest (DRF; Han dkk. 2020) dirumuskan ulang untuk respons kontinu (DRF-R) dengan ambang bootstrap simpul $\tau$ sebagai parameter. DRF-R diverifikasi pada tingkat kode, dievaluasi dengan simulasi Monte Carlo faktorial (54 kondisi data × 4 nodesize × 7 metode × 100 ulangan), lalu diuji pada 35 data regresi OpenML-CTR23.
+
+**Perhatian:** dokumen ini adalah *pipeline* analisis yang dapat direproduksi, bukan laporan angka yang diketik. Seluruh tabel dan gambar dihitung ulang dari berkas hasil yang tersimpan di server. Simulasi penuh dan benchmark memerlukan berjam-jam, sehingga kodenya ditampilkan tetapi **tidak dijalankan** saat *Knit*; contoh **satu ulangan** dijalankan langsung untuk memperlihatkan setiap langkah.
+
+**Cara menjalankan:** buka berkas ini di RStudio Server, lalu klik **Knit → Knit to HTML**. Jangan menjalankan potongan dari tengah dengan Ctrl+Enter sebelum seluruh dokumen dijalankan, karena setiap bagian memakai objek dari bagian sebelumnya. Waktu Knit sekitar 10–15 menit.
+</div>
+
+# Tujuan, desain, dan data
+
+Kajian 1 menjawab empat pertanyaan:
+
+1. Bagaimana DRF dirumuskan untuk respons kontinu, dan apakah implementasinya benar?
+2. Kapan DRF-R lebih baik atau lebih buruk daripada RF menurut bentuk fungsi, ukuran data, SNR, dan nodesize?
+3. Mekanisme apa yang menjelaskan perbedaan tersebut (bias, ragam, ragam antarpohon, porsi tingkat pohon yang dibootstrap)?
+4. Apakah pola simulasi tampak pada data nyata?
+
+Empat tahap kerja: **(1) membangun sintaks, (2) verifikasi dan simulasi, (3) data nyata, (4) penjelasan.**
+
+## Struktur berkas input
+
+Seluruh berkas berada di folder `~/3-DRF` pada RStudio Server IPB.
+
+| Berkas | Isi | Dipakai pada |
+|:--|:--|:--|
+| `DRF/src/*.c, *.f, rf.h` | Kode C/Fortran DRF Han dkk. (2020) dan dua berkas jalur regresi yang diubah | Bagian 2 |
+| `DRF/src/DRFreg.so` | DRF-R sebelum ambang dijadikan parameter (ambang tetap 0,1) | Verifikasi Tahap 3 |
+| `KODE/regTree_drf_v3.c` | Jalur regresi dengan ambang $\tau$ yang dapat diatur dari R | Bagian 2 |
+| `DRF3/src/DRFreg3.so` | Hasil kompilasi DRF-R versi 3 | Bagian 2–5 |
+| `HASIL/verifikasi_DRF/A_identitas_regresi.csv` | 100 data regresi: `oob.times` dan simpul akhir RF, DRF-Han, DRF-R | Verifikasi Tahap 1 |
+| `HASIL/verifikasi_DRF/A_klasifikasi.csv` | 20 data klasifikasi: `oob.times` RF dan DRF-Han | Verifikasi Tahap 1 |
+| `HASIL/DRFreg_v3/per_ulangan.csv` | Satu baris per kondisi data × ulangan × nodesize × metode | Bagian 4 |
+| `HASIL/DRFreg_v3/per_ulangan_ETp.csv` | ET dengan $m=p$ pada data dan bilangan acak yang sama | Bagian 4 |
+| `HASIL/DRFreg_v3/bias_ragam.csv`, `bias_ragam_ETp.csv` | Bias kuadrat dan ragam pada 300 titik evaluasi tetap | Bagian 4 |
+| `HASIL/DRFreg_v3/per_ulangan_mtryp.csv` | RF dan DRF-R dengan $m=p$ (50 ulangan, nodesize 5) | Bagian 4 |
+| `DATA/CTR23/t*.rds` | 35 data OpenML-CTR23 (unduhan `unduh_CTR23.R`) | Bagian 5 |
+| `HASIL/CTR23_v3/per_lipatan.csv` | Galat setiap metode pada 5 lipatan × 5 ulangan × 35 data | Bagian 5 |
+
+Kolom utama `per_ulangan.csv`: `fungsi` (linear, tangga, campuran), `N` (ukuran data), `snr`, `nodesize` (`ns5` = 5 kasus, `ns2` = 2%, `ns5p` = 5%, `ns10` = 10% data latih), `r` (ulangan), `metode`, `MSE_f` (galat terhadap fungsi sebenarnya dengan 200 pohon), `MSE_B1`…`MSE_B200` (galat dengan $B$ pohon pertama), `ragam_pohon`, `rho_pohon`, `rasio_latih` (galat latih/$\sigma^2$), `daun`, `detik`.
+
+## KONFIGURASI UTAMA
+
+```{r konfigurasi}
+# ===== KONFIGURASI UTAMA =====
+BASIS <- Sys.getenv("DRF_BASIS", unset = if (.Platform$OS.type == "windows") "D:/USULAN PROPOSAL DISERTASI 25/DISERTASI/3-DRF" else
+  path.expand("~/3-DRF"))
+KODE_DIR  <- file.path(BASIS, "KODE")
+DRF_LAMA  <- file.path(BASIS, "DRF", "src", "DRFreg.so")
+DRF_DIR   <- file.path(BASIS, "DRF3")
+DRF_LIB   <- "DRFreg3.so"
+C_BARU    <- file.path(KODE_DIR, "regTree_drf_v3.c")
+HASIL_SIM <- file.path(BASIS, "HASIL", "DRFreg_v3")
+HASIL_BM  <- file.path(BASIS, "HASIL", "CTR23_v3")
+HASIL_VER <- file.path(BASIS, "HASIL", "verifikasi_DRF")
+DATA_BM   <- file.path(BASIS, "DATA", "CTR23")
+
+# Folder keluaran laporan ini
+OUT_DIR <- file.path(BASIS, "HASIL", "LAPORAN_KAJIAN1")
+TAB_DIR <- file.path(OUT_DIR, "tabel")
+FIG_DIR <- file.path(OUT_DIR, "gambar_300dpi")
+dir.create(TAB_DIR, recursive = TRUE, showWarnings = FALSE)
+dir.create(FIG_DIR, recursive = TRUE, showWarnings = FALSE)
+
+# Berkas input yang wajib ada
+WAJIB <- c(file.path(DRF_DIR, "src", DRF_LIB), DRF_LAMA, C_BARU, DATA_BM,
+           file.path(HASIL_VER, c("A_identitas_regresi.csv", "A_klasifikasi.csv")),
+           file.path(HASIL_SIM, c("per_ulangan.csv", "per_ulangan_ETp.csv", "bias_ragam.csv",
+                                  "bias_ragam_ETp.csv", "per_ulangan_mtryp.csv")),
+           file.path(HASIL_BM, "per_lipatan.csv"))
+hilang <- WAJIB[!file.exists(WAJIB)]
+if (length(hilang)) stop("Berkas input tidak ditemukan:\n", paste(hilang, collapse = "\n"), call. = FALSE)
+
+# Satu thread per proses
+Sys.setenv(OMP_NUM_THREADS = "1", OPENBLAS_NUM_THREADS = "1", MKL_NUM_THREADS = "1",
+           OMP_THREAD_LIMIT = "1", R_RANGER_NUM_THREADS = "1")
+options(ranger.num.threads = 1)
+WAKTU_MULAI <- Sys.time()
+cat("Basis      :", BASIS, "\nHasil simulasi:", HASIL_SIM, "\nHasil benchmark:", HASIL_BM,
+    "\nKeluaran laporan:", OUT_DIR, "\n")
+```
+
+## Paket
+
+```{r paket}
+suppressPackageStartupMessages({
+  library(randomForest)   # RF baku dan getTree
+  library(ranger)         # Extra-Trees
+})
+paket_opsional <- c(openxlsx = requireNamespace("openxlsx", quietly = TRUE))
+paket_opsional
+R.version.string
+c(randomForest = as.character(packageVersion("randomForest")), ranger = as.character(packageVersion("ranger")))
+```
+
+Label metode dan warna yang dipakai pada seluruh tabel dan gambar:
+
+```{r label}
+LAB <- c(RF = "RF", RF_TB = "RF-TB", RF_SS = "RF-SS", ET = "ET (m=3)", ET_p = "ET (m=p)",
+         DRF_a000 = "DRF-R tau=0", DRF_a005 = "DRF-R tau=0,05", DRF_a010 = "DRF-R tau=0,1", DRF_a020 = "DRF-R tau=0,2")
+WARNA <- c(DRF_a000 = "#0072B2", DRF_a005 = "#56B4E9", DRF_a010 = "#009E73", DRF_a020 = "#E69F00",
+           RF_TB = "black", ET_p = "#CC79A7", RF = "#D55E00")
+tabel <- function(x, digits = 3, ...) knitr::kable(x, digits = digits, format.args = list(decimal.mark = ","), ...)
+```
+
+
+# Membangun DRF-R dari DRF
+
+## Gagasan dan perubahan
+
+Random forest (RF) mengambil bootstrap sekali di awal setiap pohon, sehingga tiap pohon hanya memakai sekitar 63,2% kasus berbeda. DRF memindahkan bootstrap ke dalam pohon: simpul akar berisi seluruh data, bootstrap diambil di simpul yang cukup besar **hanya untuk memilih pemisah**, lalu **kasus asli** diteruskan ke simpul anak. Han dkk. (2020) merumuskan DRF untuk klasifikasi. DRF-R mengubah tiga hal:
+
+| Bagian | DRF (klasifikasi) | DRF-R (regresi) |
+|:--|:--|:--|
+| Ukuran kebaikan pemisah | Penurunan indeks Gini | Penurunan jumlah kuadrat galat |
+| Nilai simpul akhir | Kelas terbanyak | Rataan respons kasus asli |
+| Batas bootstrap simpul | Tetap $n_t \ge 0{,}1\,n$ | Parameter $\tau$: $n_t \ge \tau n$ |
+
+Dengan $\tau = 0$ setiap simpul dibootstrap; dengan $\tau > 1$ tidak ada bootstrap sama sekali (setara RF tanpa bootstrap per pohon, RF-TB).
+
+## Langkah manual dengan R dasar
+
+Fungsi berikut menuliskan algoritma DRF-R dengan R dasar agar setiap langkah terbaca. Kajian memakai versi C yang jauh lebih cepat (Bagian 2.3) dengan aturan yang sama.
+
+**Input:** matriks peubah `X`, respons `y`, `mtry`, nodesize `k`, ambang `tau`. **Keluaran:** tabel simpul pohon (`kedalaman`, `n_kasus`, `dibootstrap`, `peubah`, `potong`, `nilai`).
+
+```{r manual-fungsi}
+skor_jkg <- function(yy) {                       # penurunan jumlah kuadrat galat tiap titik potong
+  m <- length(yy); cs <- cumsum(yy)[-m]; tot <- sum(yy); nl <- seq_len(m - 1)
+  cs^2 / nl + (tot - cs)^2 / (m - nl) - tot^2 / m
+}
+
+cari_pemisah <- function(X, y, idx, vars) {      # pemisah terbaik di antara peubah kandidat
+  best <- list(skor = 1e-10, j = NA, c = NA)
+  for (j in vars) {
+    xj <- X[idx, j]; o <- order(xj); x <- xj[o]; m <- length(x)
+    ok <- x[-m] < x[-1]
+    if (!any(ok)) next
+    s <- skor_jkg(y[idx][o]); s[!ok] <- -Inf; i <- which.max(s)
+    if (s[i] > best$skor) best <- list(skor = s[i], j = j, c = (x[i] + x[i + 1]) / 2)
+  }
+  best
+}
+
+tumbuh_pohon_manual <- function(X, y, mtry, k, tau) {
+  n <- nrow(X)
+  anggota <- list(seq_len(n)); kedalaman <- 0L               # akar = seluruh kasus asli
+  peubah <- potong <- NA_real_; kiri <- kanan <- NA_integer_; boot <- NA
+  t <- 1L
+  while (t <= length(anggota)) {
+    I <- anggota[[t]]
+    if (length(I) > k) {
+      boot[t] <- length(I) >= tau * n                          # aturan ambang tau
+      S <- if (boot[t]) I[sample.int(length(I), replace = TRUE)] else I
+      ps <- cari_pemisah(X, y, S, sample(ncol(X), mtry))      # pemisah dicari pada S
+      if (!is.na(ps$j)) {
+        m <- length(anggota)
+        anggota[[m + 1]] <- I[X[I, ps$j] <= ps$c]             # kasus ASLI diteruskan
+        anggota[[m + 2]] <- I[X[I, ps$j] > ps$c]
+        peubah[t] <- ps$j; potong[t] <- ps$c; kiri[t] <- m + 1L; kanan[t] <- m + 2L
+        kedalaman[m + 1:2] <- kedalaman[t] + 1L
+      }
+    }
+    t <- t + 1L
+  }
+  M <- length(anggota); pad <- function(v) { length(v) <- M; v }
+  data.frame(simpul = seq_len(M), kedalaman = pad(kedalaman), n_kasus = lengths(anggota),
+             dibootstrap = pad(boot), peubah = pad(peubah), potong = pad(potong),
+             kiri = pad(kiri), kanan = pad(kanan), nilai = sapply(anggota, function(I) mean(y[I])))
+}
+```
+
+Contoh satu pohon pada data kecil ($n = 300$, lima peubah, respons tangga pada $x_1$):
+
+```{r manual-contoh}
+set.seed(2)
+Xc <- matrix(runif(300 * 5), 300, 5)
+yc <- 3 * (Xc[, 1] > 0.5) + rnorm(300, sd = 0.5)
+pohon_c <- tumbuh_pohon_manual(Xc, yc, mtry = 1, k = 5, tau = 0.1)
+head(transform(pohon_c, potong = round(potong, 3), nilai = round(nilai, 3)), 10)
+with(pohon_c[!is.na(pohon_c$peubah), ], table(kedalaman, dibootstrap))
+```
+
+Tabel silang menunjukkan bahwa dengan $\tau = 0{,}1$ hanya simpul besar di tingkat atas pohon yang dibootstrap. Porsi tingkat pohon yang menerima bootstrap didekati Persamaan (5) naskah:
+
+```{r pi-n}
+pi_n <- function(n, tau = 0.1, k = 5) pmin(1, log2(1 / tau) / log2(n / k))
+round(c(tingkat_terbootstrap = log2(1 / 0.1), `n=100` = pi_n(100), `n=650` = pi_n(650), `n=5000` = pi_n(5000)), 2)
+```
+
+## Implementasi C yang dipakai dalam kajian
+
+DRF-R diimplementasikan dengan mengubah dua berkas jalur regresi pada kode C Han dkk. (2020): `regrf_drf.c` menghapus bootstrap per pohon, dan `regTree_drf_v3.c` menambahkan bootstrap simpul dengan ambang $\tau$ yang dapat diatur dari R. Baris yang memuat ambang:
+
+```{r kode-c}
+baris_c <- readLines(C_BARU)
+cat(paste(grep("drf_ambang", baris_c), grep("drf_ambang", baris_c, value = TRUE), sep = ": "), sep = "\n")
+```
+
+### Kompilasi (sekali saja; sudah dilakukan di server)
+
+Perintah berikut menyalin berkas sumber ke `DRF3/src`, mengganti `regTree_drf.c` dengan versi 3, lalu mengompilasi `DRFreg3.so`. Karena berkas sudah terbentuk, potongan ini **tidak dijalankan** saat Knit.
+
+```{r kompilasi, eval = FALSE}
+src3 <- file.path(DRF_DIR, "src")
+dir.create(src3, recursive = TRUE, showWarnings = FALSE)
+asal <- list.files(file.path(BASIS, "DRF", "src"), full.names = TRUE)
+file.copy(asal[!grepl("\\.(o|so|dll)$", asal)], src3)
+file.copy(C_BARU, file.path(src3, "regTree_drf.c"), overwrite = TRUE)
+setwd(src3)
+system("R CMD SHLIB -o DRFreg3.so classTree.c regrf_drf.c regTree_drf.c rf.c rfsub_drf.f rfutils.c")
+```
+
+### Memuat DRF-R dan fungsi pemanggilnya
+
+```{r muat-dll}
+dll3 <- dyn.load(file.path(DRF_DIR, "src", DRF_LIB))
+DRF_DLL <- dll3[["name"]]
+setel_ambang <- function(a) invisible(.C("setel_ambang_drf", as.double(a), PACKAGE = DRF_DLL))
+baca_ambang  <- function() .C("baca_ambang_drf", a = double(1), PACKAGE = DRF_DLL)$a
+setel_ambang(0.2); baca_ambang()
+setel_ambang(0.1); baca_ambang()
+c(DLL = DRF_DLL, berkas = dll3[["path"]])
+```
+
+Fungsi `DRF.default()` adalah salinan `FuncDRF.R` Han dkk. (2020). Perbedaannya hanya pada pemanggilan `.C`, yang diarahkan ke DLL DRF-R lewat `PACKAGE = DRF_DLL`, dan rumus `nrnodes <- 2 * sampsize + 1` yang mengikuti paket randomForest terbaru. Objek keluarannya berkelas `randomForest`, sehingga `predict()` dan `getTree()` dari paket randomForest dapat dipakai. Klik **Code** untuk membuka kodenya.
+
+```{r drf-default, class.source = "fold-hide"}
+mylevels <- function(x) if (is.factor(x)) levels(x) else 0
+DRF.default <-
+  function(x, y=NULL,  xtest=NULL, ytest=NULL, ntree=500,
+           mtry=if (!is.null(y) && !is.factor(y))
+             max(floor(ncol(x)/3), 1) else floor(sqrt(ncol(x))),
+           replace=TRUE, classwt=NULL, cutoff, strata,
+           sampsize = if (replace) nrow(x) else ceiling(.632*nrow(x)),
+           nodesize = if (!is.null(y) && !is.factor(y)) 5 else 1,
+           maxnodes=NULL,
+           importance=FALSE, localImp=FALSE, nPerm=1,
+           proximity, oob.prox=proximity,
+           norm.votes=TRUE, do.trace=FALSE,
+           keep.forest=!is.null(y) && is.null(xtest), corr.bias=FALSE,
+           keep.inbag=FALSE, ...) {
+    addclass <- is.null(y)
+    classRF <- addclass || is.factor(y)
+    if (!classRF && length(unique(y)) <= 5) {
+      warning("The response has five or fewer unique values.  Are you sure you want to do regression?")
+    }
+    if (classRF && !addclass && length(unique(y)) < 2) 
+      stop("Need at least two classes to do classification.")
+    n <- nrow(x)
+    p <- ncol(x)
+    if (n == 0) stop("data (x) has 0 rows")
+    x.row.names <- rownames(x)
+    x.col.names <- if (is.null(colnames(x))) 1:ncol(x) else colnames(x)
+    
+    ## overcome R's lazy evaluation:
+    keep.forest <- keep.forest
+    
+    testdat <- !is.null(xtest)
+    if (testdat) {
+      if (ncol(x) != ncol(xtest)) 
+        stop("x and xtest must have same number of columns")
+      ntest <- nrow(xtest)
+      xts.row.names <- rownames(xtest)
+    }
+    
+    ## Make sure mtry is in reasonable range.
+    if (mtry < 1 || mtry > p) 
+      warning("invalid mtry: reset to within valid range")
+    mtry <- max(1, min(p, round(mtry)))
+    if (!is.null(y)) {
+      if (length(y) != n) stop("length of response must be the same as predictors")
+      addclass <- FALSE
+    } else {
+      if (!addclass) addclass <- TRUE
+      y <- factor(c(rep(1, n), rep(2, n)))
+      x <- rbind(x, x)
+    }
+    
+    ## Check for NAs.
+    if (any(is.na(x))) stop("NA not permitted in predictors")
+    if (testdat && any(is.na(xtest))) stop("NA not permitted in xtest")
+    if (any(is.na(y))) stop("NA not permitted in response")
+    if (!is.null(ytest) && any(is.na(ytest))) stop("NA not permitted in ytest")
+    
+    if (is.data.frame(x)) {
+      xlevels <- lapply(x, mylevels)
+      ncat <- sapply(xlevels, length)
+      ## Treat ordered factors as numerics.
+      ncat <- ifelse(sapply(x, is.ordered), 1, ncat)
+      x <- data.matrix(x)
+      if(testdat) {
+        if(!is.data.frame(xtest)) 
+          stop("xtest must be data frame if x is")
+        xfactor <- which(sapply(xtest, is.factor))
+        if (length(xfactor) > 0) {
+          for (i in xfactor) {
+            if (any(! levels(xtest[[i]]) %in% xlevels[[i]])) 
+              stop("New factor levels in xtest not present in x")
+            xtest[[i]] <- factor(xlevels[[i]][match(xtest[[i]], xlevels[[i]])], levels=xlevels[[i]])
+          }
+        }
+        xtest <- data.matrix(xtest)
+      }
+    } else {
+      ncat <- rep(1, p)
+      names(ncat) <- colnames(x)
+      xlevels <- as.list(rep(0, p))
+    }
+    
+    maxcat <- max(ncat)
+    if (maxcat > 53) stop("Can not handle categorical predictors with more than 53 categories.")
+    
+    if (classRF) {
+      nclass <- length(levels(y))
+      
+      ## Check for empty classes:
+      if (any(table(y) == 0)) stop("Can't have empty classes in y.")
+      
+      if (!is.null(ytest)) {
+        if (!is.factor(ytest)) stop("ytest must be a factor")
+        if (!all(levels(y) == levels(ytest))) stop("y and ytest must have the same levels")
+      }
+      
+      if (missing(cutoff)) {
+        cutoff <- rep(1 / nclass, nclass)
+      } else {
+        if (sum(cutoff) > 1 || sum(cutoff) < 0 || !all(cutoff > 0) || length(cutoff) != nclass) {
+          stop("Incorrect cutoff specified.")
+        }
+        if (!is.null(names(cutoff))) {
+          if (!all(names(cutoff) %in% levels(y))) { stop("Wrong name(s) for cutoff") }
+          cutoff <- cutoff[levels(y)]
+        }
+      }
+      
+      if (!is.null(classwt)) {
+        if (length(classwt) != nclass) stop("length of classwt not equal to number of classes")
+        
+        ## If classwt has names, match to class labels.
+        if (!is.null(names(classwt))) {
+          if (!all(names(classwt) %in% levels(y))) { stop("Wrong name(s) for classwt") }
+          classwt <- classwt[levels(y)]
+        }
+        
+        if (any(classwt <= 0)) stop("classwt must be positive")
+        ipi <- 1
+      } else {
+        classwt <- rep(1, nclass)
+        ipi <- 0
+      }
+    } else addclass <- FALSE
+    
+    if (missing(proximity)) proximity <- addclass
+    if (proximity) {
+      prox <- matrix(0.0, n, n)
+      proxts <- if (testdat) matrix(0, ntest, ntest + n) else double(1)
+    } else {
+      prox <- proxts <- double(1)
+    }
+    
+    if (localImp) {
+      importance <- TRUE
+      impmat <- matrix(0, p, n)
+    } else impmat <- double(1)
+    
+    if (importance) {
+      if (nPerm < 1) nPerm <- as.integer(1) else nPerm <- as.integer(nPerm)
+      if (classRF) {
+        impout <- matrix(0.0, p, nclass + 2)
+        impSD <- matrix(0.0, p, nclass + 1)
+      } else {
+        impout <- matrix(0.0, p, 2)
+        impSD <- double(p)
+        names(impSD) <- x.col.names
+      }
+    } else {
+      impout <- double(p)
+      impSD <- double(1)
+    }
+    
+    nsample <- if (addclass) 2 * n else n
+    Stratify <- length(sampsize) > 1
+    if ((!Stratify) && sampsize > nrow(x)) stop("sampsize too large")
+    if (Stratify && (!classRF)) stop("sampsize should be of length one")
+    if (classRF) {
+      if (Stratify) {
+        if (missing(strata)) strata <- y
+        if (!is.factor(strata)) strata <- as.factor(strata)
+        nsum <- sum(sampsize)
+        if (length(sampsize) > nlevels(strata)) stop("sampsize has too many elements.")
+        if (any(sampsize <= 0) || nsum == 0) stop("Bad sampsize specification")
+        
+        ## If sampsize has names, match to class labels.
+        if (!is.null(names(sampsize))) { sampsize <- sampsize[levels(strata)] }
+        if (any(sampsize > table(strata))) stop("sampsize can not be larger than class frequency")
+      } else {
+        nsum <- sampsize
+      }
+      nrnodes <- 2 * trunc(nsum / nodesize) + 1
+    } else {
+      ## For regression trees, need to do this to get maximal trees.
+      ## disamakan dengan randomForest terpasang agar ukuran pohon tidak terpotong
+      nrnodes <- 2 * sampsize + 1
+    }
+    
+    if (!is.null(maxnodes)) {
+      ## convert # of terminal nodes to total # of nodes
+      maxnodes <- 2 * maxnodes - 1
+      if (maxnodes > nrnodes) warning("maxnodes exceeds its max value.")
+      nrnodes <- min(c(nrnodes, max(c(maxnodes, 1))))
+    }
+    
+    ## Compiled code expects variables in rows and observations in columns.
+    x <- t(x)
+    storage.mode(x) <- "double"
+    
+    if (testdat) {
+      xtest <- t(xtest)
+      storage.mode(xtest) <- "double"
+      
+      if (is.null(ytest)) {
+        ytest <- labelts <- 0
+      } else {
+        labelts <- TRUE
+      }
+    } else {
+      xtest <- double(1)
+      ytest <- double(1)
+      ntest <- 1
+      labelts <- FALSE
+    }
+    
+    nt <- if (keep.forest) ntree else 1
+    
+    if (classRF) {
+      cwt <- classwt
+      threshold <- cutoff
+      error.test <- if (labelts) double((nclass+1) * ntree) else double(1)
+      
+      rfout <- .C("classRF", PACKAGE = DRF_DLL,
+                  x = x,
+                  xdim = as.integer(c(p, n)),
+                  y = as.integer(y),
+                  nclass = as.integer(nclass),
+                  ncat = as.integer(ncat),
+                  maxcat = as.integer(maxcat),
+                  sampsize = as.integer(sampsize),
+                  strata = if (Stratify) as.integer(strata) else integer(1),
+                  Options = as.integer(c(addclass,
+                                         importance,
+                                         localImp,
+                                         proximity,
+                                         oob.prox,
+                                         do.trace,
+                                         keep.forest,
+                                         replace,
+                                         Stratify,
+                                         keep.inbag)),
+                  ntree = as.integer(ntree),
+                  mtry = as.integer(mtry),
+                  ipi = as.integer(ipi),
+                  classwt = as.double(cwt),
+                  cutoff = as.double(threshold),
+                  nodesize = as.integer(nodesize),
+                  outcl = integer(nsample),
+                  counttr = integer(nclass * nsample),
+                  prox = prox,
+                  impout = impout,
+                  impSD = impSD,
+                  impmat = impmat,
+                  nrnodes = as.integer(nrnodes),
+                  ndbigtree = integer(ntree),
+                  nodestatus = integer(nt * nrnodes),
+                  bestvar = integer(nt * nrnodes),
+                  treemap = integer(nt * 2 * nrnodes),
+                  nodepred = integer(nt * nrnodes),
+                  xbestsplit = double(nt * nrnodes),
+                  errtr = double((nclass+1) * ntree),
+                  testdat = as.integer(testdat),
+                  xts = as.double(xtest),
+                  clts = as.integer(ytest),
+                  nts = as.integer(ntest),
+                  countts = double(nclass * ntest),
+                  outclts = as.integer(numeric(ntest)),
+                  labelts = as.integer(labelts),
+                  proxts = proxts,
+                  errts = error.test,
+                  inbag = if (keep.inbag) matrix(integer(n * ntree), n) else integer(n),
+                  DUP=FALSE)[-1]
+      
+      if (keep.forest) {
+        ## deal with the random forest outputs
+        max.nodes <- max(rfout$ndbigtree)
+        treemap <- aperm(array(rfout$treemap, dim = c(2, nrnodes, ntree)), c(2, 1, 3))[1:max.nodes, , , drop=FALSE]
+      }
+      
+      if (!addclass) {
+        ## Turn the predicted class into a factor like y.
+        out.class <- factor(rfout$outcl, levels=1:nclass, labels=levels(y))
+        names(out.class) <- x.row.names
+        con <- table(observed = y, predicted = out.class)[levels(y), levels(y)]
+        con <- cbind(con, class.error = 1 - diag(con)/rowSums(con))
+      }
+      
+      out.votes <- t(matrix(rfout$counttr, nclass, nsample))[1:n, ]
+      oob.times <- rowSums(out.votes)
+      if (norm.votes) out.votes <- t(apply(out.votes, 1, function(x) x/sum(x)))
+      dimnames(out.votes) <- list(x.row.names, levels(y))
+      class(out.votes) <- c(class(out.votes), "votes")
+      
+      if (testdat) {
+        out.class.ts <- factor(rfout$outclts, levels=1:nclass, labels=levels(y))
+        names(out.class.ts) <- xts.row.names
+        out.votes.ts <- t(matrix(rfout$countts, nclass, ntest))
+        dimnames(out.votes.ts) <- list(xts.row.names, levels(y))
+        if (norm.votes) out.votes.ts <- t(apply(out.votes.ts, 1, function(x) x/sum(x)))
+        class(out.votes.ts) <- c(class(out.votes.ts), "votes")
+        if (labelts) {
+          testcon <- table(observed = ytest, predicted = out.class.ts)[levels(y), levels(y)]
+          testcon <- cbind(testcon, class.error = 1 - diag(testcon)/rowSums(testcon))
+        }
+      }
+      cl <- match.call()
+      cl[[1]] <- as.name("randomForest")
+      out <- list(call = cl,
+                  type = if (addclass) "unsupervised" else "classification",
+                  predicted = if (addclass) NULL else out.class,
+                  err.rate = if (addclass) NULL else t(matrix(rfout$errtr, nclass+1, ntree, dimnames=list(c("OOB", levels(y)), NULL))),
+                  confusion = if (addclass) NULL else con,
+                  votes = out.votes,
+                  oob.times = oob.times,
+                  classes = levels(y),
+                  importance = if (importance) matrix(rfout$impout, p, nclass+2, dimnames = list(x.col.names, c(levels(y), "MeanDecreaseAccuracy", "MeanDecreaseGini")))
+                  else matrix(rfout$impout, ncol=1, dimnames=list(x.col.names, "MeanDecreaseGini")),
+                  importanceSD = if (importance) matrix(rfout$impSD, p, nclass + 1, dimnames = list(x.col.names, c(levels(y), "MeanDecreaseAccuracy")))
+                  else NULL,
+                  localImportance = if (localImp) matrix(rfout$impmat, p, n, dimnames = list(x.col.names,x.row.names)) else NULL,
+                  proximity = if (proximity) matrix(rfout$prox, n, n, dimnames = list(x.row.names, x.row.names)) else NULL,
+                  ntree = ntree,
+                  mtry = mtry,
+                  forest = if (!keep.forest) NULL else {
+                    list(ndbigtree = rfout$ndbigtree,
+                         nodestatus = matrix(rfout$nodestatus, ncol = ntree)[1:max.nodes,, drop=FALSE],
+                         bestvar = matrix(rfout$bestvar, ncol = ntree)[1:max.nodes,, drop=FALSE],
+                         treemap = treemap,
+                         nodepred = matrix(rfout$nodepred, ncol = ntree)[1:max.nodes,, drop=FALSE],
+                         xbestsplit = matrix(rfout$xbestsplit, ncol = ntree)[1:max.nodes,, drop=FALSE],
+                         pid = rfout$classwt, cutoff=cutoff, ncat=ncat,
+                         maxcat = maxcat,
+                         nrnodes = max.nodes, ntree = ntree,
+                         nclass = nclass, xlevels=xlevels)
+                  },
+                  y = if (addclass) NULL else y,
+                  test = if(!testdat) NULL else list( predicted = out.class.ts,
+                                                      err.rate = if (labelts) t(matrix(rfout$errts, nclass+1,
+                                                                                       ntree,
+                                                                                       dimnames=list(c("Test", levels(y)), NULL))) else NULL,
+                                                      confusion = if (labelts) testcon else NULL,
+                                                      votes = out.votes.ts,
+                                                      proximity = if(proximity) matrix(rfout$proxts, nrow=ntest,
+                                                                                       dimnames = list(xts.row.names, c(xts.row.names,
+                                                                                                                        x.row.names))) else NULL),
+                  inbag = if (keep.inbag) matrix(rfout$inbag, nrow=nrow(rfout$inbag), 
+                                                 dimnames=list(x.row.names, NULL)) else NULL)
+    } else {
+      ymean <- mean(y)
+      y <- y - ymean
+      ytest <- ytest - ymean
+      rfout <- .C("regRF", PACKAGE = DRF_DLL,
+                  x,
+                  as.double(y),
+                  as.integer(c(n, p)),
+                  as.integer(sampsize),
+                  as.integer(nodesize),
+                  as.integer(nrnodes),
+                  as.integer(ntree),
+                  as.integer(mtry),
+                  as.integer(c(importance, localImp, nPerm)),
+                  as.integer(ncat),
+                  as.integer(maxcat),
+                  as.integer(do.trace),
+                  as.integer(proximity),
+                  as.integer(oob.prox),
+                  as.integer(corr.bias),
+                  ypred = double(n),
+                  impout = impout,
+                  impmat = impmat,
+                  impSD = impSD,
+                  prox = prox,
+                  ndbigtree = integer(ntree),
+                  nodestatus = matrix(integer(nrnodes * nt), ncol=nt),
+                  leftDaughter = matrix(integer(nrnodes * nt), ncol=nt),
+                  rightDaughter = matrix(integer(nrnodes * nt), ncol=nt),
+                  nodepred = matrix(double(nrnodes * nt), ncol=nt),
+                  bestvar = matrix(integer(nrnodes * nt), ncol=nt),
+                  xbestsplit = matrix(double(nrnodes * nt), ncol=nt),
+                  mse = double(ntree),
+                  keep = as.integer(c(keep.forest, keep.inbag)),
+                  replace = as.integer(replace),
+                  testdat = as.integer(testdat),
+                  xts = xtest,
+                  ntest = as.integer(ntest),
+                  yts = as.double(ytest),
+                  labelts = as.integer(labelts),
+                  ytestpred = double(ntest),
+                  proxts = proxts,
+                  msets = double(if (labelts) ntree else 1),
+                  coef = double(2),
+                  oob.times = integer(n),
+                  inbag = if (keep.inbag) matrix(integer(n * ntree), n) else integer(1),
+                  
+                  DUP=FALSE)[c(16:28, 36:41)]
+      
+      ## Format the forest component, if present.
+      if (keep.forest) {
+        max.nodes <- max(rfout$ndbigtree)
+        rfout$nodestatus <- rfout$nodestatus[1:max.nodes, , drop=FALSE]
+        rfout$bestvar <- rfout$bestvar[1:max.nodes, , drop=FALSE]
+        rfout$nodepred <- rfout$nodepred[1:max.nodes, , drop=FALSE] + ymean
+        rfout$xbestsplit <- rfout$xbestsplit[1:max.nodes, , drop=FALSE]
+        rfout$leftDaughter <- rfout$leftDaughter[1:max.nodes, , drop=FALSE]
+        rfout$rightDaughter <- rfout$rightDaughter[1:max.nodes, , drop=FALSE]
+      }
+      cl <- match.call()
+      cl[[1]] <- as.name("randomForest")
+      
+      ## Make sure those obs. that have not been OOB get NA as prediction.
+      ypred <- rfout$ypred
+      if (any(rfout$oob.times < 1)) {
+        ypred[rfout$oob.times == 0] <- NA
+      }
+      out <- list(call = cl,
+                  type = "regression",
+                  predicted = structure(ypred + ymean, names=x.row.names),
+                  mse = rfout$mse,
+                  rsq = 1 - rfout$mse / (var(y) * (n-1) / n),
+                  oob.times = rfout$oob.times,
+                  importance = if (importance) matrix(rfout$impout, p, 2, dimnames=list(x.col.names, c("%IncMSE","IncNodePurity"))) else
+                    matrix(rfout$impout, ncol=1, dimnames=list(x.col.names, "IncNodePurity")),
+                  importanceSD=if (importance) rfout$impSD else NULL,
+                  localImportance = if (localImp) matrix(rfout$impmat, p, n, dimnames=list(x.col.names, x.row.names)) else NULL,
+                  proximity = if (proximity) matrix(rfout$prox, n, n, dimnames = list(x.row.names, x.row.names)) else NULL,
+                  ntree = ntree,
+                  mtry = mtry,
+                  forest = if (keep.forest)
+                    c(rfout[c("ndbigtree", "nodestatus", "leftDaughter", "rightDaughter", "nodepred", "bestvar",
+                              "xbestsplit")],
+                      list(ncat = ncat), list(nrnodes=max.nodes),
+                      list(ntree=ntree), list(xlevels=xlevels)) else NULL,
+                  
+                  coefs = if (corr.bias) rfout$coef else NULL,
+                  y = y + ymean,
+                  test = if(testdat) { list(predicted = structure(rfout$ytestpred + ymean, names=xts.row.names),
+                                            mse = if(labelts) rfout$msets else NULL,
+                                            rsq = if(labelts) 1 - rfout$msets / (var(ytest) * (n-1) / n) else NULL,
+                                            proximity = if (proximity) matrix(rfout$proxts / ntree, nrow = ntest, dimnames = list(xts.row.names,                                                                                                               c(xts.row.names, x.row.names))) else NULL)
+                  } else NULL,
+                  inbag = if (keep.inbag) matrix(rfout$inbag, nrow(rfout$inbag), dimnames=list(x.row.names, NULL)) else NULL)
+    }
+    class(out) <- "randomForest"
+    return(out)
+  }
+```
+
+
+# Verifikasi implementasi (Tabel 2)
+
+## Tahap 1: perilaku kode asli Han pada respons numerik
+
+Tahap ini dijalankan sebelumnya dengan skrip `verifikasi_DRF.R` (Bagian A) karena memerlukan kode asli Han. Rancangannya: 100 data regresi (fungsi linear, Friedman, atau tangga; $n = 100$ atau 500; SNR 4; 100 pohon; benih `set.seed(k)` untuk data dan `set.seed(1000 + k)` untuk setiap hutan) dan 20 data klasifikasi. Ukurannya adalah rataan `oob.times`, yaitu banyaknya pohon yang tidak memuat suatu kasus. Bila tidak ada bootstrap per pohon, `oob.times` bernilai 0.
+
+**Input:** `A_identitas_regresi.csv` dan `A_klasifikasi.csv`.
+
+```{r tahap1}
+A  <- read.csv(file.path(HASIL_VER, "A_identitas_regresi.csv"))
+AK <- read.csv(file.path(HASIL_VER, "A_klasifikasi.csv"))
+dim(A); dim(AK)
+head(A[, c("k", "fungsi", "n", "oob_RF", "oob_Han", "oob_DRFR", "simpul_RF", "simpul_Han", "simpul_DRFR")])
+tahap1 <- data.frame(
+  ukuran  = c("Rataan oob.times, regresi (100 data)", "Rataan simpul akhir, regresi", "Rataan oob.times, klasifikasi (20 data)"),
+  RF      = c(mean(A$oob_RF), mean(A$simpul_RF), mean(AK$oob_RF)),
+  DRF_Han = c(mean(A$oob_Han), mean(A$simpul_Han), mean(AK$oob_Han)),
+  DRF_R   = c(mean(A$oob_DRFR), mean(A$simpul_DRFR), NA))
+tabel(tahap1, digits = 2)
+write.csv(tahap1, file.path(TAB_DIR, "T2a_verifikasi_tahap1.csv"), row.names = FALSE)
+```
+
+Pada respons numerik, `oob.times` kode asli Han sama dengan RF (sekitar 36,7 dari 100 pohon), sedangkan DRF-R bernilai 0. Pada klasifikasi, kode asli Han bernilai 0. Mekanisme DRF pada kode asli hanya aktif pada jalur klasifikasi.
+
+## Tahap 2: pemeriksaan setiap simpul pada 50 pohon
+
+Setiap simpul DRF-R diperiksa: (a) nilai simpul akhir sama dengan rataan respons kasus asli; (b) pada simpul kecil ($n_t < 0{,}1n$) titik potong terletak di antara dua nilai asli berurutan dan pemisahnya optimal pada kasus asli; (c) pada simpul besar ($n_t \ge 0{,}1n$) jejak bootstrap terlihat, yaitu titik potong melompati nilai asli atau pemisahnya tidak optimal pada kasus asli. Agar keoptimalan dapat diuji, mtry $= p = 3$.
+
+```{r tahap2-fungsi}
+TOL <- 1e-9
+ambil_pohon <- function(fit, k) {                 # struktur pohon ke-k dari objek randomForest
+  f <- fit$forest; nd <- f$ndbigtree[k]
+  data.frame(kiri = f$leftDaughter[1:nd, k], kanan = f$rightDaughter[1:nd, k], var = f$bestvar[1:nd, k],
+             potong = f$xbestsplit[1:nd, k], status = f$nodestatus[1:nd, k], pred = f$nodepred[1:nd, k])
+}
+anggota_simpul <- function(tr, x) {               # kasus asli di setiap simpul
+  a <- vector("list", nrow(tr)); a[[1]] <- seq_len(nrow(x))
+  for (k in seq_len(nrow(tr))) {
+    if (tr$status[k] == -1 || tr$kiri[k] == 0) next
+    idx <- a[[k]]; ke_kiri <- x[idx, tr$var[k]] <= tr$potong[k]
+    a[[tr$kiri[k]]] <- idx[ke_kiri]; a[[tr$kanan[k]]] <- idx[!ke_kiri]
+  }
+  a
+}
+delta_maks <- function(xv, yv) {                  # penurunan JKG terbesar pada kasus asli
+  o <- order(xv); xs <- xv[o]; ys <- yv[o]; m <- length(ys)
+  if (m < 2) return(-Inf)
+  cs <- cumsum(ys)[-m]; nl <- seq_len(m - 1); tot <- sum(ys)
+  cr <- cs^2 / nl + (tot - cs)^2 / (m - nl) - tot^2 / m
+  sah <- xs[-m] < xs[-1]
+  if (any(sah)) max(cr[sah]) else -Inf
+}
+delta_pada <- function(xv, yv, c) {
+  kiri <- xv <= c
+  sum(yv[kiri])^2 / sum(kiri) + sum(yv[!kiri])^2 / sum(!kiri) - sum(yv)^2 / length(yv)
+}
+jenis_potong <- function(xv, c) {
+  u <- sort(unique(xv))
+  if (length(u) < 2) return("tidak_sah")
+  if (any(abs((u[-1] + u[-length(u)]) / 2 - c) < 1e-12)) return("berurutan")
+  tengah <- outer(u, u, "+") / 2
+  if (any(abs(tengah[upper.tri(tengah)] - c) < 1e-12)) "melompat" else "tidak_sah"
+}
+periksa_hutan <- function(fit, x, y, n) {
+  hasil <- list()
+  for (b in seq_len(fit$ntree)) {
+    tr <- ambil_pohon(fit, b); a <- anggota_simpul(tr, x)
+    for (k in seq_len(nrow(tr))) {
+      idx <- a[[k]]; nt <- length(idx); akhir <- tr$status[k] == -1
+      baris <- data.frame(pohon = b, simpul = k, n_t = nt, akhir = akhir, boot_aktif = nt >= 0.1 * n,
+                          rataan_asli = NA, jenis = NA, optimal = NA)
+      if (akhir) {
+        baris$rataan_asli <- nt > 0 && abs(tr$pred[k] - mean(y[idx])) < TOL * max(1, abs(tr$pred[k]))
+      } else {
+        v <- tr$var[k]; yv <- y[idx]
+        baris$jenis <- jenis_potong(x[idx, v], tr$potong[k])
+        terbaik <- max(sapply(seq_len(ncol(x)), function(j) delta_maks(x[idx, j], yv)))
+        baris$optimal <- delta_pada(x[idx, v], yv, tr$potong[k]) >= terbaik - TOL * (1 + abs(terbaik))
+      }
+      hasil[[length(hasil) + 1]] <- baris
+    }
+  }
+  do.call(rbind, hasil)
+}
+```
+
+**Input:** data bangkitan $n = 200$, $p = 3$, $y = 2\,\mathbf 1(x_1 > 0{,}5) + x_2 + \varepsilon$, $\varepsilon \sim N(0; 0{,}5^2)$. **Keluaran:** tabel pemeriksaan simpul `T2b_verifikasi_tahap2.csv` dan rincian per simpul `verifikasi_tahap2_simpul.csv`.
+
+```{r tahap2, cache = TRUE}
+setel_ambang(0.1)
+set.seed(2026)
+x2 <- matrix(runif(200 * 3), 200, 3, dimnames = list(NULL, paste0("X", 1:3)))
+y2 <- 2 * (x2[, 1] > 0.5) + x2[, 2] + rnorm(200, 0, 0.5)
+fit2 <- DRF.default(x2, y2, ntree = 50, mtry = 3, nodesize = 5)
+cek <- periksa_hutan(fit2, x2, y2, 200)
+ak <- cek[cek$akhir, ]; dl <- cek[!cek$akhir, ]
+kcl <- dl[!dl$boot_aktif, ]; bsr <- dl[dl$boot_aktif, ]
+tahap2 <- data.frame(
+  pemeriksaan = c("oob.times DRF-R (rataan)", "Nilai simpul akhir = rataan respons kasus asli",
+                  "n_t < 0,1n: titik potong di antara dua nilai asli berurutan", "n_t < 0,1n: pemisah optimal",
+                  "n_t >= 0,1n: titik potong melompati nilai asli", "n_t >= 0,1n: pemisah tidak optimal pada kasus asli"),
+  hasil = c(sprintf("%.2f", mean(fit2$oob.times)),
+            sprintf("%d dari %d", sum(ak$rataan_asli), nrow(ak)),
+            sprintf("%d dari %d", sum(kcl$jenis == "berurutan"), nrow(kcl)),
+            sprintf("%d dari %d", sum(kcl$optimal), nrow(kcl)),
+            sprintf("%d dari %d (%.1f%%)", sum(bsr$jenis == "melompat"), nrow(bsr), 100 * mean(bsr$jenis == "melompat")),
+            sprintf("%d dari %d (%.1f%%)", sum(!bsr$optimal), nrow(bsr), 100 * mean(!bsr$optimal))))
+tabel(tahap2)
+write.csv(tahap2, file.path(TAB_DIR, "T2b_verifikasi_tahap2.csv"), row.names = FALSE)
+write.csv(cek, file.path(TAB_DIR, "verifikasi_tahap2_simpul.csv"), row.names = FALSE)
+```
+
+## Tahap 3: parameter ambang
+
+Tiga uji kesetaraan: (i) $\tau = 0{,}1$ menghasilkan prediksi yang sama dengan kode sebelum ambang dijadikan parameter (`DRFreg.so`); (ii) $\tau > 1$ dengan mtry $= p$ dibandingkan dengan RF tanpa bootstrap per pohon; (iii) $\tau = 0$ menghasilkan pohon yang berbeda. **Input:** data campuran $n = 400$, $p = 10$, data uji 200.
+
+```{r tahap3-data}
+P <- 10; MTRY <- floor(P / 3)
+f_sim <- function(x, fungsi) {
+  tangga <- 2 * (x[, 1] > 0.5) + (x[, 2] > 0.5) - 2 * (x[, 1] > 0.5) * (x[, 2] > 0.5)
+  switch(fungsi,
+         linear   = 2 * x[, 1] + x[, 2] - x[, 3],
+         tangga   = tangga,
+         campuran = tangga + 2 * sin(pi * x[, 3] * x[, 4]) + 4 * (x[, 5] - 0.5)^2)
+}
+bangkit_x <- function(n) matrix(runif(n * P), n, P, dimnames = list(NULL, paste0("X", 1:P)))
+set.seed(7); x3 <- bangkit_x(400); y3 <- f_sim(x3, "campuran") + rnorm(400, 0, 0.5); xu3 <- bangkit_x(200)
+```
+
+```{r tahap3}
+# (i) tau = 0,1 dibandingkan kode lama
+dll_lama <- dyn.load(DRF_LAMA)[["name"]]
+DRF_DLL <- dll_lama; set.seed(11); p_lama <- predict(DRF.default(x3, y3, ntree = 50, mtry = MTRY), xu3)
+DRF_DLL <- dll3[["name"]]; setel_ambang(0.1); set.seed(11); p_v3 <- predict(DRF.default(x3, y3, ntree = 50, mtry = MTRY), xu3)
+# (ii) tau > 1 dibandingkan RF tanpa bootstrap per pohon
+setel_ambang(2); set.seed(12); fd <- DRF.default(x3, y3, ntree = 5, mtry = P)
+set.seed(12); fr <- randomForest(x3, y3, ntree = 5, mtry = P, replace = FALSE, sampsize = 400)
+# (iii) tau = 0
+setel_ambang(0); set.seed(13); f0 <- DRF.default(x3, y3, ntree = 5, mtry = P)
+setel_ambang(0.1)
+tahap3 <- data.frame(uji = c("(i) tau = 0,1 vs kode lama", "(ii) tau > 1 vs RF tanpa bootstrap", "(iii) tau = 0 vs tau > 1"),
+                     selisih_prediksi_maks = c(max(abs(p_lama - p_v3)), max(abs(predict(fd, xu3) - predict(fr, xu3))),
+                                               max(abs(predict(f0, xu3) - predict(fd, xu3)))))
+tabel(tahap3, digits = 4)
+write.csv(tahap3, file.path(TAB_DIR, "T2c_verifikasi_tahap3.csv"), row.names = FALSE)
+```
+
+Selisih pada uji (ii) diperiksa per pohon: banyak simpul dan porsi simpul dengan peubah dan titik potong yang sama.
+
+```{r tahap3-pohon}
+banding <- t(sapply(1:5, function(b) {
+  td <- ambil_pohon(fd, b); tr <- ambil_pohon(fr, b); m <- min(nrow(td), nrow(tr))
+  sama <- td$var[1:m] == tr$var[1:m] & abs(td$potong[1:m] - tr$potong[1:m]) < 1e-12
+  c(pohon = b, simpul_DRFR = nrow(td), simpul_RFTB = nrow(tr), persen_identik = 100 * mean(sama))
+}))
+tabel(banding, digits = 1)
+write.csv(banding, file.path(TAB_DIR, "T2d_verifikasi_tahap3_pohon.csv"), row.names = FALSE)
+```
+
+Perbedaan yang tersisa pada uji (ii) berasal dari pemutusan seri (*tie-breaking*): randomForest mengacak urutan kasus pada setiap pohon sehingga aliran bilangan acak bergeser, sedangkan struktur pohonnya hampir sama.
+
+
+# Simulasi Monte Carlo
+
+## Rancangan
+
+```{r rancangan}
+R_ULANG <- 100                      # ulangan per kondisi data
+NTREE   <- 200                      # banyak pohon
+B_GRID  <- c(1, 2, 5, 10, 20, 50, 100, 150, 200)   # ukuran hutan untuk uji Scornet
+M_EVAL  <- 300                      # titik evaluasi tetap untuk bias-ragam
+SEED    <- 2026
+DATA_K  <- expand.grid(fungsi = c("linear", "tangga", "campuran"),
+                       N = c(200, 500, 1000, 2000, 4000, 10000),
+                       snr = c(1, 4, 10), stringsAsFactors = FALSE)
+NODESIZE <- c(ns5 = 0, ns2 = 0.02, ns5p = 0.05, ns10 = 0.10)   # 0 berarti 5 kasus
+METODE <- c("RF", "RF_TB", "ET", "DRF_a000", "DRF_a005", "DRF_a010", "DRF_a020")
+AMBANG <- c(DRF_a000 = 0, DRF_a005 = 0.05, DRF_a010 = 0.10, DRF_a020 = 0.20)
+FAKTOR <- c("fungsi", "N", "snr", "nodesize")
+c(kondisi_data = nrow(DATA_K), ulangan = R_ULANG, nodesize = length(NODESIZE), metode = length(METODE),
+  total_hutan = nrow(DATA_K) * R_ULANG * length(NODESIZE) * length(METODE) * 2)
+head(DATA_K, 9)
+```
+
+Setiap ulangan membangkitkan satu data berukuran $N$, membaginya acak menjadi dua lipatan, lalu melatih setiap metode pada satu lipatan dan mengujinya pada lipatan lain dalam dua arah. Data, lipatan, dan benih pohon sama untuk seluruh metode dan nodesize sehingga perbandingannya berpasangan.
+
+## Pembangkitan data
+
+Sepuluh peubah seragam pada (0, 1); fungsi linear memakai $x_1$–$x_3$, tangga $x_1$–$x_2$, campuran $x_1$–$x_5$. Ragam galat $\sigma^2 = \mathrm{Var}\{f(X)\}/\mathrm{SNR}$, dengan $\mathrm{Var}\{f(X)\}$ dihitung dari $10^5$ titik.
+
+```{r dgp}
+set.seed(SEED)
+VAR_F <- sapply(c(linear = "linear", tangga = "tangga", campuran = "campuran"),
+                function(f) var(f_sim(bangkit_x(1e5), f)))
+set.seed(SEED + 999)
+X0 <- bangkit_x(M_EVAL)                                     # titik evaluasi tetap
+F0 <- sapply(names(VAR_F), function(f) f_sim(X0, f))
+bangkit <- function(N, fungsi, snr) {
+  x <- bangkit_x(N)
+  f <- f_sim(x, fungsi)
+  list(x = x, f = f, y = f + rnorm(N, 0, sqrt(VAR_F[[fungsi]] / snr)))
+}
+round(VAR_F, 4)
+```
+
+## Fungsi pendugaan dan ukuran
+
+```{r fungsi-sim}
+latih_hutan <- function(metode, x, y, ns, seed) {
+  set.seed(seed)
+  if (metode == "RF") return(randomForest(x, y, ntree = NTREE, mtry = MTRY, nodesize = ns))
+  if (metode == "RF_TB") return(randomForest(x, y, ntree = NTREE, mtry = MTRY, nodesize = ns,
+                                             replace = FALSE, sampsize = nrow(x)))
+  if (metode == "ET") return(ranger(x = as.data.frame(x), y = y, num.trees = NTREE, mtry = MTRY,
+                                    min.node.size = ns, splitrule = "extratrees", num.random.splits = 1,
+                                    replace = FALSE, sample.fraction = 1, num.threads = 1, seed = seed))
+  setel_ambang(AMBANG[[metode]])
+  DRF.default(x, y, ntree = NTREE, mtry = MTRY, nodesize = ns)
+}
+prediksi <- function(fit, x, semua = FALSE) {
+  if (inherits(fit, "ranger"))
+    return(predict(fit, data = as.data.frame(x), predict.all = semua, num.threads = 1)$predictions)
+  if (semua) predict(fit, x, predict.all = TRUE)$individual else predict(fit, x)
+}
+banyak_daun <- function(fit) {
+  if (inherits(fit, "ranger")) return(mean((lengths(fit$forest$split.varIDs) + 1) / 2))
+  mean((fit$forest$ndbigtree + 1) / 2)
+}
+ukur_hutan <- function(fit, x_lat, y_lat, x_uji, f_uji, s2) {
+  ind <- prediksi(fit, x_uji, TRUE)                                  # prediksi setiap pohon
+  kum <- sweep(t(apply(ind, 1, cumsum)), 2, seq_len(NTREE), "/")    # rataan B pohon pertama
+  e   <- ind - f_uji
+  ke  <- suppressWarnings(cor(e))
+  c(setNames(colMeans((kum[, B_GRID, drop = FALSE] - f_uji)^2), paste0("MSE_B", B_GRID)),
+    MSE_pohon   = mean(e^2),
+    rho_pohon   = (sum(ke, na.rm = TRUE) - NTREE) / (NTREE * (NTREE - 1)),
+    ragam_pohon = mean(apply(ind, 1, var)),
+    rasio_latih = mean((y_lat - prediksi(fit, x_lat))^2) / s2,
+    daun        = banyak_daun(fit))
+}
+```
+
+## Satu ulangan, langkah demi langkah
+
+Contoh: kondisi ke-7 (fungsi linear, $N = 1.000$, SNR 1), ulangan pertama, nodesize 5 kasus, arah pertama.
+
+**Langkah 1. Bangkitkan data.**
+
+```{r ul-1}
+kd <- 7; r <- 1
+kond <- DATA_K[kd, ]; kond
+set.seed(SEED + 1e5 * kd + r)
+d <- bangkit(kond$N, kond$fungsi, kond$snr)
+s2 <- VAR_F[[kond$fungsi]] / kond$snr
+dim(d$x); round(head(cbind(d$x[, 1:4], f = d$f, y = d$y)), 3)
+c(ragam_f = var(d$f), sigma2 = s2, SNR_empiris = var(d$f) / var(d$y - d$f))
+```
+
+```{r ul-1-plot, fig.height = 3.5}
+gambar_ul1 <- function() {
+  par(mfrow = c(1, 2), mar = c(4, 4, 2, 1))
+  plot(d$x[, 1], d$y, pch = 19, cex = 0.4, col = "grey50", xlab = "X1", ylab = "y", main = "Respons terhadap X1")
+  plot(d$f, d$y, pch = 19, cex = 0.4, col = "grey50", xlab = "f(x) sebenarnya", ylab = "y", main = "Respons terhadap f(x)")
+  abline(0, 1, col = "red")
+}
+png(file.path(FIG_DIR, "G_ulangan1_data.png"), width = 2400, height = 1050, res = 300); gambar_ul1(); invisible(dev.off())
+gambar_ul1()
+```
+
+**Langkah 2. Bagi dua lipatan.**
+
+```{r ul-2}
+idx <- sample(kond$N)
+lipat <- list(idx[seq_len(kond$N / 2)], idx[-seq_len(kond$N / 2)])
+a <- 1; lat <- lipat[[a]]; uji <- lipat[[3 - a]]
+c(n_latih = length(lat), n_uji = length(uji), irisan = length(intersect(lat, uji)))
+```
+
+**Langkah 3. Latih ketujuh metode dan hitung ukurannya.**
+
+```{r ul-3, cache = TRUE}
+ns <- 5
+hasil_ul <- do.call(rbind, lapply(METODE, function(m) {
+  t0 <- Sys.time()
+  fit <- latih_hutan(m, d$x[lat, ], d$y[lat], ns, SEED + 2e7 + 1e5 * kd + 10 * r + a)
+  u <- ukur_hutan(fit, d$x[lat, ], d$y[lat], d$x[uji, ], d$f[uji], s2)
+  data.frame(metode = m, MSE_f = u[["MSE_B200"]], ragam_pohon = u[["ragam_pohon"]], rho_pohon = u[["rho_pohon"]],
+             rasio_latih = u[["rasio_latih"]], daun = u[["daun"]],
+             detik = as.numeric(difftime(Sys.time(), t0, units = "secs")))
+}))
+hasil_ul$rasio_thd_RF <- hasil_ul$MSE_f / hasil_ul$MSE_f[hasil_ul$metode == "RF"]
+tabel(hasil_ul, digits = 4)
+write.csv(hasil_ul, file.path(TAB_DIR, "ulangan1_kd07_r001_ns5_arah1.csv"), row.names = FALSE)
+```
+
+**Langkah 4. Plot prediksi terhadap fungsi sebenarnya** (RF dan DRF-R $\tau = 0{,}1$).
+
+```{r ul-4, fig.height = 3.8, cache = TRUE}
+fit_rf  <- latih_hutan("RF", d$x[lat, ], d$y[lat], ns, SEED + 2e7 + 1e5 * kd + 10 * r + a)
+fit_drf <- latih_hutan("DRF_a010", d$x[lat, ], d$y[lat], ns, SEED + 2e7 + 1e5 * kd + 10 * r + a)
+gambar_ul4 <- function() {
+  par(mfrow = c(1, 2), mar = c(4, 4, 2, 1))
+  for (f in list(list(fit_rf, "RF"), list(fit_drf, "DRF-R tau=0,1"))) {
+    plot(d$f[uji], prediksi(f[[1]], d$x[uji, ]), pch = 19, cex = 0.4, col = "grey40",
+         xlab = "f(x) sebenarnya (data uji)", ylab = "Prediksi", main = f[[2]])
+    abline(0, 1, col = "red")
+  }
+}
+png(file.path(FIG_DIR, "G_ulangan1_prediksi.png"), width = 2400, height = 1150, res = 300); gambar_ul4(); invisible(dev.off())
+gambar_ul4()
+```
+
+**Langkah 5. Ulangan lengkap.** Fungsi berikut mengulang Langkah 2–3 untuk keempat nodesize dan kedua arah, serta menyimpan prediksi pada titik evaluasi tetap `X0` untuk bias-ragam.
+
+```{r satu-ulangan-fungsi}
+satu_ulangan <- function(kd, r) {
+  kond <- DATA_K[kd, ]
+  set.seed(SEED + 1e5 * kd + r)
+  d <- bangkit(kond$N, kond$fungsi, kond$snr)
+  s2 <- VAR_F[[kond$fungsi]] / kond$snr
+  idx <- sample(kond$N)
+  lipat <- list(idx[seq_len(kond$N / 2)], idx[-seq_len(kond$N / 2)])
+  n_lat <- kond$N / 2
+  hasil <- list(); pred0 <- list()
+  for (nm in names(NODESIZE)) {
+    ns <- if (NODESIZE[[nm]] == 0) 5 else max(5, ceiling(NODESIZE[[nm]] * n_lat))
+    for (a in 1:2) {
+      lat <- lipat[[a]]; uji <- lipat[[3 - a]]
+      for (m in METODE) {
+        t0 <- Sys.time()
+        fit <- latih_hutan(m, d$x[lat, ], d$y[lat], ns, SEED + 2e7 + 1e5 * kd + 10 * r + a)
+        detik <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+        u <- ukur_hutan(fit, d$x[lat, ], d$y[lat], d$x[uji, ], d$f[uji], s2)
+        hasil[[length(hasil) + 1]] <- data.frame(kond, nodesize = nm, nodesize_n = ns, n_latih = n_lat,
+                                                 r = r, arah = a, metode = m, t(u), detik = detik,
+                                                 check.names = FALSE)
+        if (a == 1) pred0[[paste(nm, m, sep = "|")]] <- as.numeric(prediksi(fit, X0))
+      }
+    }
+  }
+  list(ukuran = do.call(rbind, hasil), pred0 = pred0)
+}
+```
+
+```{r satu-ulangan, cache = TRUE}
+u1 <- satu_ulangan(7, 1)$ukuran
+dim(u1)
+ring_u1 <- aggregate(cbind(MSE_B200, daun, detik) ~ metode + nodesize, data = u1, FUN = mean)
+tabel(ring_u1[order(ring_u1$nodesize, ring_u1$metode), ], digits = 4)
+write.csv(u1, file.path(TAB_DIR, "ulangan1_kd07_r001_lengkap.csv"), row.names = FALSE)
+```
+
+## Simulasi penuh di RStudio Server
+
+Simulasi penuh terdiri atas 5.400 tugas (54 kondisi × 100 ulangan) dan membutuhkan sekitar 10 jam dengan 20 inti. Kode berikut **tidak dijalankan** saat Knit. Setiap tugas disimpan sebagai berkas `.rds` di `HASIL/DRFreg_v3/mc`; tugas yang sudah ada dilewati sehingga proses dapat dilanjutkan bila terputus.
+
+```{r mc-penuh, eval = FALSE}
+DIR_MC <- file.path(HASIL_SIM, "mc")
+nama_berkas <- function(kd, r) file.path(DIR_MC, sprintf("d%02d_r%03d.rds", kd, r))
+kerjakan <- function(j, tugas) {
+  kd <- tugas$kd[j]; r <- tugas$r[j]
+  if (file.exists(nama_berkas(kd, r))) return(NULL)
+  res <- tryCatch(satu_ulangan(kd, r), error = function(e) e)
+  if (inherits(res, "error")) return(sprintf("GAGAL d%02d r%03d: %s", kd, r, conditionMessage(res)))
+  saveRDS(res, nama_berkas(kd, r))
+  sprintf("d%02d r%03d selesai", kd, r)
+}
+dir.create(DIR_MC, showWarnings = FALSE, recursive = TRUE)
+tugas <- expand.grid(r = seq_len(R_ULANG), kd = seq_len(nrow(DATA_K)))
+tugas <- tugas[!file.exists(nama_berkas(tugas$kd, tugas$r)), ]
+cl <- parallel::makeCluster(20)
+parallel::clusterCall(cl, function(p) { assign("SEBAGAI_WORKER", TRUE, envir = globalenv()); source(p); NULL },
+                      file.path(KODE_DIR, "kajian_DRF_regresi_v3.R"))
+log <- parallel::parLapplyLB(cl, seq_len(nrow(tugas)), kerjakan, tugas = tugas)
+parallel::stopCluster(cl)
+```
+
+**Perintah di Terminal RStudio Server** (satu thread per proses agar total CPU terkendali):
+
+```
+cd ~/3-DRF/KODE
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 nohup Rscript -e 'N_INTI <- 20; source("~/3-DRF/KODE/kajian_DRF_regresi_v3.R")' > ~/3-DRF/HASIL/log_v3.txt 2>&1 &
+uptime                                        # beban server
+ls ~/3-DRF/HASIL/DRFreg_v3/mc | wc -l         # kemajuan (target 5400)
+tail -20 ~/3-DRF/HASIL/log_v3.txt             # pesan terakhir
+```
+
+Setelah selesai, skrip menggabungkan seluruh `.rds` menjadi `per_ulangan.csv` dan `bias_ragam.csv`. Simulasi tambahan ET ($m=p$) dan mtry $=p$ dijalankan dengan cara yang sama memakai `kajian_ETp_v3.R` dan `kajian_mtryp_v3.R`; keduanya memakai data, lipatan, dan benih yang sama. **Mengunduh hasil ke laptop:** panel *Files* → buka `3-DRF/HASIL/DRFreg_v3` → centang berkas `.csv` → *More* → *Export*.
+
+Bias kuadrat dan ragam dihitung dari prediksi `pred0` di titik evaluasi tetap `X0` atas 100 ulangan (arah pertama):
+
+```{r bias-ragam-kode, eval = FALSE}
+f <- list.files(DIR_MC, pattern = "\\.rds$", full.names = TRUE)
+semua <- lapply(f, readRDS)
+kd_r <- do.call(rbind, lapply(basename(f), function(b) as.integer(regmatches(b, gregexpr("[0-9]+", b))[[1]])))
+bv <- list()
+for (kd in seq_len(nrow(DATA_K))) {
+  pilih_f <- which(kd_r[, 1] == kd)
+  f0 <- F0[, DATA_K$fungsi[kd]]
+  for (key in names(semua[[pilih_f[1]]]$pred0)) {
+    Pm <- sapply(semua[pilih_f], function(s) s$pred0[[key]])      # 300 titik x 100 ulangan
+    mu <- rowMeans(Pm)
+    bg <- strsplit(key, "\\|")[[1]]
+    bv[[length(bv) + 1]] <- data.frame(DATA_K[kd, ], nodesize = bg[1], metode = bg[2], R = ncol(Pm),
+                                       bias2 = mean((mu - f0)^2), ragam = mean(apply(Pm, 1, var)),
+                                       MSE0 = mean((Pm - f0)^2))
+  }
+}
+write.csv(do.call(rbind, bv), file.path(HASIL_SIM, "bias_ragam.csv"), row.names = FALSE)
+```
+
+
+# Hasil simulasi
+
+## Membaca hasil
+
+**Input:** `per_ulangan.csv` (simulasi utama) dan `per_ulangan_ETp.csv` (ET dengan $m=p$). Baris ET $m=p$ digabungkan dengan baris simulasi utama.
+
+```{r baca-sim, cache = TRUE}
+pu <- read.csv(file.path(HASIL_SIM, "per_ulangan.csv"))
+pe <- read.csv(file.path(HASIL_SIM, "per_ulangan_ETp.csv"))
+pu <- rbind(pu, pe[, names(pu)])
+dim(pu)
+table(pu$metode, pu$nodesize)
+head(pu[, c("fungsi", "N", "snr", "nodesize", "r", "metode", "MSE_f", "ragam_pohon", "daun", "detik")])
+```
+
+Pemeriksaan reproduksibilitas: hasil satu ulangan pada Bagian 4 harus sama dengan baris yang sama di berkas hasil.
+
+```{r cocok-ulangan}
+cocok <- merge(aggregate(MSE_B200 ~ metode + nodesize, data = u1, FUN = mean),
+               pu[pu$fungsi == "linear" & pu$N == 1000 & pu$snr == 1 & pu$r == 1, c("metode", "nodesize", "MSE_f")])
+c(baris_dicocokkan = nrow(cocok), selisih_maksimum = max(abs(cocok$MSE_B200 - cocok$MSE_f)))
+```
+
+## Rasio terhadap RF dan uji Wilcoxon
+
+Untuk setiap kondisi data dan nodesize, galat setiap metode dibagi galat RF pada ulangan yang sama. Perbedaannya diuji dengan uji Wilcoxon bertanda berpasangan, dan nilai-$p$ dari 216 kondisi dikoreksi Holm per metode.
+
+```{r rasio, cache = TRUE}
+rf_ul <- pu[pu$metode == "RF", c(FAKTOR, "r", "MSE_f")]
+pas <- merge(pu[pu$metode != "RF", c(FAKTOR, "r", "metode", "MSE_f")], rf_ul, by = c(FAKTOR, "r"), suffixes = c("", "_RF"))
+pas$rasio <- pas$MSE_f / pas$MSE_f_RF
+rasio <- do.call(rbind, lapply(split(pas, pas[, c(FAKTOR, "metode")], drop = TRUE), function(d)
+  data.frame(d[1, c(FAKTOR, "metode")], rasio = mean(d$rasio), MCSE = sd(d$rasio) / sqrt(nrow(d)),
+             p = wilcox.test(d$MSE_f, d$MSE_f_RF, paired = TRUE, exact = FALSE)$p.value)))
+rasio$p_holm <- ave(rasio$p, rasio$metode, FUN = function(p) p.adjust(p, "holm"))
+rasio$status <- with(rasio, ifelse(p_holm >= 0.05, "tidak berbeda", ifelse(rasio < 1, "lebih kecil", "lebih besar")))
+rownames(rasio) <- NULL
+head(rasio)
+write.csv(rasio, file.path(TAB_DIR, "rasio_terhadap_RF_per_kondisi.csv"), row.names = FALSE)
+```
+
+### Tabel 3. Rasio menurut nodesize
+
+Angka dalam kurung: banyaknya kondisi (dari 54) dengan galat signifikan lebih kecil / lebih besar daripada RF.
+
+```{r tabel3}
+M_UTAMA <- c("DRF_a000", "DRF_a005", "DRF_a010", "DRF_a020", "RF_TB", "ET_p")
+NS <- c("ns5", "ns2", "ns5p", "ns10")
+sel3 <- function(m, ns) {
+  d <- rasio[rasio$metode == m & rasio$nodesize == ns, ]
+  sprintf("%.3f (%d/%d)", mean(d$rasio), sum(d$status == "lebih kecil"), sum(d$status == "lebih besar"))
+}
+tab3 <- outer(M_UTAMA, NS, Vectorize(sel3))
+dimnames(tab3) <- list(LAB[M_UTAMA], c("k = 5", "k = 2% n", "k = 5% n", "k = 10% n"))
+tabel(tab3)
+write.csv(tab3, file.path(TAB_DIR, "T3_rasio_nodesize.csv"))
+```
+
+### Tabel 4 dan Gambar 1. Ukuran data dan SNR (nodesize 5)
+
+```{r tabel4}
+r5 <- rasio[rasio$nodesize == "ns5", ]
+tab4 <- do.call(cbind, lapply(c("DRF_a000", "DRF_a010", "RF_TB"), function(m) {
+  d <- r5[r5$metode == m, ]
+  t4 <- tapply(d$rasio, d[, c("N", "snr")], mean)
+  colnames(t4) <- paste0(LAB[m], ": SNR ", colnames(t4)); t4
+}))
+tabel(tab4)
+write.csv(tab4, file.path(TAB_DIR, "T4_rasio_N_SNR_ns5.csv"))
+```
+
+```{r gambar1, fig.height = 4.2}
+gambar1 <- function() {
+  par(mfrow = c(1, 3), mar = c(4, 4, 2, 1), oma = c(3, 0, 0, 0))
+  for (s in c(1, 4, 10)) {
+    plot(NA, xlim = c(200, 10000), ylim = c(0.55, 1.45), log = "x", xlab = "Ukuran data N",
+         ylab = "Rasio MSE_f terhadap RF", main = paste("SNR =", s))
+    abline(h = 1, lty = 2, col = "grey")
+    for (m in M_UTAMA) {
+      d <- r5[r5$metode == m & r5$snr == s, ]
+      q <- tapply(d$rasio, d$N, mean); se <- tapply(d$MCSE, d$N, function(v) sqrt(sum(v^2)) / length(v))
+      xN <- as.numeric(names(q))
+      lines(xN, q, type = "b", pch = 19, cex = 0.7, col = WARNA[m])
+      arrows(xN, q - 1.96 * se, xN, q + 1.96 * se, angle = 90, code = 3, length = 0.02, col = WARNA[m])
+    }
+  }
+  par(fig = c(0, 1, 0, 1), oma = c(0, 0, 0, 0), mar = c(0, 0, 0, 0), new = TRUE)
+  plot(0, 0, type = "n", bty = "n", xaxt = "n", yaxt = "n")
+  legend("bottom", LAB[M_UTAMA], col = WARNA[M_UTAMA], pch = 19, lty = 1, horiz = TRUE, bty = "n", cex = 0.75)
+}
+png(file.path(FIG_DIR, "Gambar1_rasio_N_SNR.png"), width = 2400, height = 1250, res = 300); gambar1(); invisible(dev.off())
+gambar1()
+```
+
+Urutan penduga pada $N = 10.000$ dan SNR 1, dan pemeriksaan bahwa $\tau = 0$ tidak pernah lebih buruk daripada RF pada 18 kombinasi $N$ dan SNR:
+
+```{r urutan-pi}
+d <- r5[r5$N == 10000 & r5$snr == 1, ]
+round(sort(tapply(d$rasio, d$metode, mean)), 3)
+d0 <- r5[r5$metode == "DRF_a000", ]
+c(kombinasi_N_SNR = length(unique(paste(d0$N, d0$snr))), rasio_maksimum = max(tapply(d0$rasio, paste(d0$N, d0$snr), mean)))
+```
+
+### Tabel A1. DRF-R ($\tau = 0{,}1$) menurut fungsi, $N$, dan SNR
+
+```{r tabelA1}
+d <- r5[r5$metode == "DRF_a010", ]
+tA1 <- tapply(d$rasio, list(d$N, factor(paste(d$fungsi, "SNR", d$snr),
+              paste(rep(c("linear", "tangga", "campuran"), each = 3), "SNR", c(1, 4, 10)))), mean)
+tabel(tA1)
+write.csv(tA1, file.path(TAB_DIR, "TA1_DRF010_fungsi_N_SNR.csv"))
+d[c(which.min(d$rasio), which.max(d$rasio)), c("fungsi", "N", "snr", "rasio")]
+```
+
+## Nodesize terbaik (oracle)
+
+Untuk setiap ulangan, nodesize terbaik setiap metode dipilih menurut galat terkecil dan dibandingkan dengan RF pada nodesize terbaiknya.
+
+```{r oracle, cache = TRUE}
+KUNCI_O <- c("fungsi", "N", "snr", "r", "metode")
+o <- pu[order(pu$MSE_f), ]
+o <- o[!duplicated(o[, KUNCI_O]), c(KUNCI_O, "nodesize", "MSE_f")]
+names(o)[6:7] <- c("nodesize_oracle", "MSE_oracle")
+orf <- o[o$metode == "RF", c("fungsi", "N", "snr", "r", "MSE_oracle")]
+op <- merge(o[o$metode != "RF", ], orf, by = c("fungsi", "N", "snr", "r"), suffixes = c("", "_RF"))
+op$rasio <- op$MSE_oracle / op$MSE_oracle_RF
+oracle <- do.call(rbind, lapply(split(op, op[, c("fungsi", "N", "snr", "metode")], drop = TRUE), function(d)
+  data.frame(d[1, c("fungsi", "N", "snr", "metode")], rasio = mean(d$rasio),
+             p = wilcox.test(d$MSE_oracle, d$MSE_oracle_RF, paired = TRUE, exact = FALSE)$p.value)))
+oracle$p_holm <- ave(oracle$p, oracle$metode, FUN = function(p) p.adjust(p, "holm"))
+oracle$status <- with(oracle, ifelse(p_holm >= 0.05, "tidak berbeda", ifelse(rasio < 1, "lebih kecil", "lebih besar")))
+write.csv(oracle, file.path(TAB_DIR, "oracle_terhadap_RF_per_kondisi.csv"), row.names = FALSE)
+```
+
+### Tabel 5. Rasio oracle menurut SNR
+
+```{r tabel5}
+tab5 <- t(sapply(M_UTAMA, function(m) {
+  d <- oracle[oracle$metode == m, ]
+  c(round(tapply(d$rasio, d$snr, mean), 3),
+    signifikan = sprintf("%d/%d", sum(d$status == "lebih kecil"), sum(d$status == "lebih besar")))
+}))
+rownames(tab5) <- LAB[M_UTAMA]; colnames(tab5)[1:3] <- paste("SNR", c(1, 4, 10))
+tabel(tab5)
+write.csv(tab5, file.path(TAB_DIR, "T5_oracle_SNR.csv"))
+pilih <- table(o$metode, factor(o$nodesize_oracle, NS))
+round(100 * prop.table(pilih, 1), 1)
+round(100 * (pilih[, "ns5"] + pilih[, "ns2"]) / rowSums(pilih), 1)
+```
+
+### Tabel 6. Rasio oracle menurut fungsi dan SNR
+
+```{r tabel6}
+d <- oracle[oracle$metode %in% c("ET_p", "DRF_a000", "DRF_a010", "DRF_a020"), ]
+tab6 <- tapply(d$rasio, list(paste(d$fungsi, "SNR", d$snr), d$metode), mean)
+tab6 <- tab6[paste(rep(c("linear", "tangga", "campuran"), each = 3), "SNR", c(1, 4, 10)), c("ET_p", "DRF_a000", "DRF_a010", "DRF_a020")]
+colnames(tab6) <- LAB[colnames(tab6)]
+tabel(tab6)
+write.csv(tab6, file.path(TAB_DIR, "T6_oracle_fungsi_SNR.csv"))
+for (m in c("ET_p", "DRF_a000")) {
+  d <- oracle[oracle$metode == m, ]
+  cat("\nRasio oracle", LAB[m], "menurut N x SNR\n"); print(round(tapply(d$rasio, d[, c("N", "snr")], mean), 3))
+}
+```
+
+## Bias dan ragam
+
+**Input:** `bias_ragam.csv` dan `bias_ragam_ETp.csv` (perhitungannya pada Bagian 4).
+
+### Tabel 7. Bias kuadrat, ragam, dan MSE (nodesize 5)
+
+```{r tabel7}
+bv <- rbind(read.csv(file.path(HASIL_SIM, "bias_ragam.csv")), read.csv(file.path(HASIL_SIM, "bias_ragam_ETp.csv")))
+b5 <- aggregate(cbind(bias2, ragam, MSE0) ~ metode + snr, data = bv[bv$nodesize == "ns5", ], FUN = mean)
+URUT7 <- c("RF", "DRF_a000", "DRF_a005", "DRF_a010", "DRF_a020", "RF_TB", "ET_p")
+tab7 <- do.call(cbind, lapply(c(1, 4, 10), function(s) {
+  e <- b5[b5$snr == s, ]; rownames(e) <- e$metode
+  setNames(e[URUT7, c("bias2", "ragam", "MSE0")], paste0("SNR ", s, ": ", c("bias2", "ragam", "MSE")))
+}))
+rownames(tab7) <- LAB[URUT7]
+tabel(tab7, digits = 4)
+write.csv(tab7, file.path(TAB_DIR, "T7_bias_ragam_ns5.csv"))
+```
+
+### Gambar 2. Bidang bias–ragam
+
+```{r gambar2, fig.height = 4}
+KELUARGA <- c("DRF_a000", "DRF_a005", "DRF_a010", "DRF_a020", "RF_TB")
+TAMPIL <- c(KELUARGA, "RF", "ET_p"); PCH <- c(19, 15, 18, 17, 25, 8, 4)
+gambar2 <- function() {
+  par(mfrow = c(1, 3), mar = c(4, 4, 2, 1))
+  for (s in c(1, 4, 10)) {
+    e <- b5[b5$snr == s, ]; rownames(e) <- e$metode
+    plot(e[TAMPIL, "bias2"], e[TAMPIL, "ragam"], col = WARNA[TAMPIL], pch = PCH, cex = 1.3,
+         xlab = "Bias kuadrat", ylab = "Ragam", main = paste("SNR =", s))
+    lines(e[KELUARGA, "bias2"], e[KELUARGA, "ragam"], col = "grey60")
+    mse_rf <- e["RF", "MSE0"]; curve(mse_rf - x, add = TRUE, lty = 2, col = WARNA["RF"])
+  }
+  legend("topright", LAB[TAMPIL], col = WARNA[TAMPIL], pch = PCH, cex = 0.65, bty = "n")
+}
+png(file.path(FIG_DIR, "Gambar2_bias_ragam.png"), width = 2400, height = 1150, res = 300); gambar2(); invisible(dev.off())
+gambar2()
+```
+
+## Hukum bilangan besar dan sifat tingkat pohon
+
+Teorema 3.1 Scornet (2017) diuji dengan meregresikan selisih galat hutan $B$ pohon terhadap galat 200 pohon (tanpa intersep) pada ragam antarpohon dikali $(1/B - 1/200)$.
+
+```{r scornet, cache = TRUE}
+kolom_B <- paste0("MSE_B", B_GRID)
+kurva <- aggregate(pu[, c(kolom_B, "ragam_pohon", "rho_pohon", "rasio_latih", "daun", "detik")],
+                   by = pu[, c(FAKTOR, "metode")], FUN = mean)
+uji_teori <- do.call(rbind, lapply(seq_len(nrow(kurva)), function(i) {
+  emp <- unlist(kurva[i, kolom_B]) - kurva$MSE_B200[i]
+  teo <- kurva$ragam_pohon[i] * (1 / B_GRID - 1 / 200)
+  s <- B_GRID < 200
+  m <- lm(emp[s] ~ 0 + teo[s])
+  data.frame(kurva[i, c(FAKTOR, "metode")], kemiringan = unname(coef(m)), R2 = summary(m)$r.squared)
+}))
+write.csv(uji_teori, file.path(TAB_DIR, "uji_teori_Scornet_per_kondisi.csv"), row.names = FALSE)
+u <- uji_teori[uji_teori$metode != "ET_p", ]
+c(round(quantile(u$kemiringan, c(0.05, 0.95)), 3), R2_minimum = round(min(u$R2), 4))
+```
+
+### Tabel 8. Sifat tingkat pohon (nodesize 5, median atas 54 kondisi)
+
+```{r tabel8}
+k5 <- merge(kurva[kurva$nodesize == "ns5", ], uji_teori[uji_teori$nodesize == "ns5", ], by = c(FAKTOR, "metode"))
+rfk <- k5[k5$metode == "RF", c("fungsi", "N", "snr", "ragam_pohon", "daun", "detik")]
+k5 <- merge(k5, rfk, by = c("fungsi", "N", "snr"), suffixes = c("", "_RF"))
+URUT8 <- c("RF", "DRF_a000", "DRF_a005", "DRF_a010", "DRF_a020", "RF_TB", "ET_p")
+tab8 <- t(sapply(URUT8, function(m) {
+  d <- k5[k5$metode == m, ]
+  c(kemiringan = median(d$kemiringan), V_relatif = median(d$ragam_pohon / d$ragam_pohon_RF),
+    rho = median(d$rho_pohon), simpul_akhir_relatif = median(d$daun / d$daun_RF),
+    galat_latih_sigma2 = median(d$rasio_latih), waktu_relatif = median(d$detik / d$detik_RF))
+}))
+rownames(tab8) <- LAB[URUT8]
+tabel(tab8)
+write.csv(tab8, file.path(TAB_DIR, "T8_sifat_pohon_ns5.csv"))
+```
+
+### Gambar 3
+
+```{r gambar3, fig.height = 4.5}
+URUT3 <- c("DRF_a000", "DRF_a005", "DRF_a010", "DRF_a020", "RF_TB", "ET_p")
+gambar3 <- function() {
+  par(mfrow = c(1, 2), mar = c(5, 4.5, 2, 1))
+  g <- kurva[kurva$metode != "ET", ]
+  plot(NA, xlim = c(1e-4, 10), ylim = c(1e-4, 10), log = "xy", xlab = "Teoretis V (1/B - 1/200)",
+       ylab = "Empiris MSE_f(B) - MSE_f(200)", main = "(a) Teorema 3.1 Scornet")
+  for (b in c(1, 2, 5, 10, 20, 50)) {
+    teo <- g$ragam_pohon * (1 / b - 1 / 200); emp <- g[[paste0("MSE_B", b)]] - g$MSE_B200
+    ok <- teo > 0 & emp > 0
+    points(teo[ok], emp[ok], pch = 16, cex = 0.3, col = adjustcolor(WARNA[g$metode[ok]], 0.4))
+  }
+  abline(0, 1)
+  boxplot(lapply(URUT3, function(m) { d <- k5[k5$metode == m, ]; d$ragam_pohon / d$ragam_pohon_RF }),
+          names = LAB[URUT3], las = 2, col = WARNA[URUT3], cex.axis = 0.7,
+          ylab = "V relatif terhadap RF", main = "(b) Ragam antarpohon, nodesize 5")
+  abline(h = 1, lty = 2, col = "grey")
+}
+png(file.path(FIG_DIR, "Gambar3_hukum_bilangan_besar.png"), width = 2400, height = 1350, res = 300); gambar3(); invisible(dev.off())
+gambar3()
+```
+
+## Tabel 9. Analisis ragam
+
+Analisis ragam log rasio DRF-R ($\tau = 0{,}1$) terhadap RF dengan pengaruh utama dan interaksi dua faktor.
+
+```{r tabel9}
+pa <- pas[pas$metode == "DRF_a010", ]
+pa[c("N", "snr")] <- lapply(pa[c("N", "snr")], factor)
+tab <- summary(aov(log(rasio) ~ (fungsi + N + snr + nodesize)^2, data = pa))[[1]]
+eta <- data.frame(sumber = trimws(rownames(tab)), db = tab$Df, JK = tab$`Sum Sq`, F = tab$`F value`,
+                  eta2 = tab$`Sum Sq` / sum(tab$`Sum Sq`), p = tab$`Pr(>F)`)
+eta <- eta[order(-eta$eta2), ]
+tabel(eta, row.names = FALSE)
+write.csv(eta, file.path(TAB_DIR, "T9_anova_eta2.csv"), row.names = FALSE)
+```
+
+## Catatan lampiran: ET dengan $m = 3$
+
+```{r et-m3}
+d <- rasio[rasio$metode == "ET", ]
+round(tapply(d$rasio, d$nodesize, mean)[NS], 3)
+round(tapply(d$rasio, d$fungsi, max), 2)
+```
+
+## Tabel A2. Simulasi tambahan mtry $= p$
+
+**Input:** `per_ulangan_mtryp.csv` (RF, DRF-R $\tau=0$ dan $0{,}1$ dengan $m=p$; nodesize 5; 50 ulangan pertama; digabung dengan baris metode lain pada ulangan yang sama).
+
+```{r mtryp, cache = TRUE}
+mp <- read.csv(file.path(HASIL_SIM, "per_ulangan_mtryp.csv"))
+table(mp$metode)
+wp <- reshape(mp[, c("fungsi", "N", "snr", "r", "metode", "MSE_f")], idvar = c("fungsi", "N", "snr", "r"),
+              timevar = "metode", direction = "wide")
+names(wp) <- sub("MSE_f.", "", names(wp), fixed = TRUE)
+bandingkan <- function(a, b) {
+  hasil <- do.call(rbind, lapply(split(wp, wp[, c("fungsi", "N", "snr")], drop = TRUE), function(d)
+    data.frame(d[1, c("fungsi", "N", "snr")], rasio = mean(d[[a]] / d[[b]]),
+               p = wilcox.test(d[[a]], d[[b]], paired = TRUE, exact = FALSE)$p.value)))
+  hasil$p_holm <- p.adjust(hasil$p, "holm")
+  hasil$status <- with(hasil, ifelse(p_holm >= 0.05, "S", ifelse(rasio < 1, "L", "B")))
+  hasil
+}
+pasangan <- list(c("RF_p", "RF"), c("DRF_a000_p", "RF_p"), c("DRF_a010_p", "RF_p"), c("ET_p", "RF_p"),
+                 c("DRF_a000_p", "ET_p"), c("DRF_a000", "RF"), c("DRF_a010", "RF"))
+hasil_p <- lapply(pasangan, function(ab) bandingkan(ab[1], ab[2]))
+names(hasil_p) <- sapply(pasangan, paste, collapse = " / ")
+ring_p <- t(sapply(hasil_p, function(h) c(rataan_rasio = round(mean(h$rasio), 3), lebih_baik = sum(h$status == "L"),
+                                          sama = sum(h$status == "S"), lebih_buruk = sum(h$status == "B"))))
+tabel(ring_p)
+write.csv(ring_p, file.path(TAB_DIR, "mtryp_ringkasan_pasangan.csv"))
+```
+
+```{r tabelA2}
+kolomA2 <- c("RF_p / RF", "DRF_a000_p / RF_p", "DRF_a010_p / RF_p", "ET_p / RF_p")
+tA2 <- do.call(rbind, lapply(c("linear", "tangga", "campuran"), function(fn) {
+  nilai <- sapply(kolomA2, function(k) { h <- hasil_p[[k]]; h <- h[h$fungsi == fn, ]; sprintf("%.3f", tapply(h$rasio, h$snr, mean)) })
+  hit <- sapply(kolomA2, function(k) { h <- hasil_p[[k]]; h <- h[h$fungsi == fn, ]; sprintf("(%d/%d)", sum(h$status == "L"), sum(h$status == "B")) })
+  data.frame(fungsi = c(fn, "", "", ""), SNR = c(1, 4, 10, ""), rbind(nilai, hit), check.names = FALSE, row.names = NULL)
+}))
+tabel(tA2)
+write.csv(tA2, file.path(TAB_DIR, "TA2_mtryp_fungsi_SNR.csv"), row.names = FALSE)
+h10 <- hasil_p[["DRF_a010_p / RF_p"]]; round(tapply(h10$rasio, h10[, c("N", "snr")], mean), 3)
+round(c(tangga = choose(8, 3), linear = choose(7, 3), campuran = choose(5, 3)) / choose(10, 3), 3)
+round(tapply(mp$detik, mp$metode, mean) / mean(mp$detik[mp$metode == "RF"]), 2)
+```
+
+
+# Benchmark pada 35 data OpenML-CTR23
+
+## Data dan pengaturan
+
+Tiga puluh lima data regresi OpenML-CTR23 (Fischer dkk. 2023) diunduh sekali dengan `unduh_CTR23.R` pada komputer yang terhubung ke OpenML (jaringan kampus memblokir OpenML), lalu disalin ke `~/3-DRF/DATA/CTR23`. Setiap data disimpan sebagai `t<task_id>_<nama>.rds` berisi `x`, `y`, `nama`, dan `task_id`. Potongan pengunduhan **tidak dijalankan** saat Knit:
+
+```{r unduh, eval = FALSE}
+# Dijalankan di laptop (internet umum): menghasilkan folder CTR23 berisi 35 berkas .rds
+install.packages("mlr3oml")
+source("unduh_CTR23.R")     # suite OpenML 353
+```
+
+```{r bm-pengaturan}
+BM_NTREE <- 200; BM_NODESIZE <- 5; BM_K <- 5; BM_R <- 5
+BM_NMAKS <- 10000; BM_LEVEL_OH <- 10; BM_SEED <- 2027
+BM_METODE <- c("RF", "RF_SS", "RF_TB", "ET", "DRF_a000", "DRF_a005", "DRF_a010", "DRF_a020")
+berkas_bm <- list.files(DATA_BM, pattern = "^t[0-9]+_.*\\.rds$", full.names = TRUE)
+length(berkas_bm)
+head(basename(berkas_bm))
+```
+
+## Penyiapan data dan pendugaan
+
+Peubah kategorik dengan paling banyak 10 taraf diubah menjadi peubah boneka, selebihnya dikodekan bilangan bulat; peubah konstan dibuang; data dengan lebih dari 10.000 amatan diambil acak 10.000 amatan dengan benih tetap. Nilai hilang pada peubah penjelas diisi median data latih setiap lipatan.
+
+```{r bm-fungsi}
+bm_siapkan_data <- function(b) {
+  d <- readRDS(b)
+  ok <- is.finite(d$y)
+  x <- d$x[ok, , drop = FALSE]; y <- d$y[ok]
+  x[] <- lapply(x, function(v) if (is.logical(v) || is.character(v)) factor(v) else v)
+  kol <- list()
+  for (nm in names(x)) {
+    v <- x[[nm]]
+    if (is.factor(v)) {
+      v <- droplevels(v)
+      if (anyNA(v)) v <- factor(ifelse(is.na(v), "(hilang)", as.character(v)))
+      if (nlevels(v) < 2) next
+      if (nlevels(v) <= BM_LEVEL_OH) {
+        m <- sapply(levels(v)[-1], function(l) as.numeric(v == l))
+        if (!is.matrix(m)) m <- matrix(m, ncol = nlevels(v) - 1)
+        colnames(m) <- make.names(paste(nm, levels(v)[-1], sep = "_"))
+        kol[[nm]] <- m
+      } else kol[[nm]] <- matrix(as.numeric(v), dimnames = list(NULL, make.names(nm)))
+    } else kol[[nm]] <- matrix(as.numeric(v), dimnames = list(NULL, make.names(nm)))
+  }
+  x <- do.call(cbind, kol)
+  colnames(x) <- make.unique(colnames(x))
+  x <- x[, apply(x, 2, function(v) length(unique(v[!is.na(v)])) > 1), drop = FALSE]
+  n_asli <- length(y)
+  set.seed(BM_SEED + d$task_id)
+  if (n_asli > BM_NMAKS) { i <- sort(sample(n_asli, BM_NMAKS)); x <- x[i, , drop = FALSE]; y <- y[i] }
+  list(nama = d$nama, task_id = d$task_id, x = x, y = y, n_asli = n_asli)
+}
+bm_isi_hilang <- function(x_lat, x_uji) {
+  med <- apply(x_lat, 2, median, na.rm = TRUE)
+  for (j in which(colSums(is.na(x_lat)) > 0 | colSums(is.na(x_uji)) > 0)) {
+    x_lat[is.na(x_lat[, j]), j] <- med[j]; x_uji[is.na(x_uji[, j]), j] <- med[j]
+  }
+  list(x_lat, x_uji)
+}
+bm_latih <- function(metode, x, y, seed) {
+  mtry <- max(floor(ncol(x) / 3), 1)
+  set.seed(seed)
+  if (metode == "RF") return(randomForest(x, y, ntree = BM_NTREE, mtry = mtry, nodesize = BM_NODESIZE))
+  if (metode == "RF_SS") return(randomForest(x, y, ntree = BM_NTREE, mtry = mtry, nodesize = BM_NODESIZE,
+                                             replace = FALSE, sampsize = ceiling(0.632 * nrow(x))))
+  if (metode == "RF_TB") return(randomForest(x, y, ntree = BM_NTREE, mtry = mtry, nodesize = BM_NODESIZE,
+                                             replace = FALSE, sampsize = nrow(x)))
+  if (metode == "ET") return(ranger(x = as.data.frame(x), y = y, num.trees = BM_NTREE, mtry = ncol(x),
+                                    min.node.size = BM_NODESIZE, splitrule = "extratrees", num.random.splits = 1,
+                                    replace = FALSE, sample.fraction = 1, num.threads = 1, seed = seed))
+  setel_ambang(AMBANG[[metode]])
+  DRF.default(x, y, ntree = BM_NTREE, mtry = mtry, nodesize = BM_NODESIZE)
+}
+bm_prediksi <- function(fit, x) if (inherits(fit, "ranger"))
+  predict(fit, data = as.data.frame(x), num.threads = 1)$predictions else predict(fit, x)
+bm_satu_lipatan <- function(berkas, r, k) {
+  d <- bm_siapkan_data(berkas)
+  set.seed(BM_SEED + 1000 * r + d$task_id)
+  lip <- sample(rep_len(seq_len(BM_K), length(d$y)))
+  uji <- which(lip == k); lat <- which(lip != k)
+  xx <- bm_isi_hilang(d$x[lat, , drop = FALSE], d$x[uji, , drop = FALSE])
+  do.call(rbind, lapply(BM_METODE, function(m) {
+    t0 <- Sys.time()
+    fit <- bm_latih(m, xx[[1]], d$y[lat], BM_SEED + 1e5 * r + 1e3 * k + d$task_id)
+    detik <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+    pr <- bm_prediksi(fit, xx[[2]])
+    data.frame(task_id = d$task_id, nama = d$nama, n = length(d$y), p = ncol(d$x), r = r, k = k, metode = m,
+               MSE = mean((d$y[uji] - pr)^2), R2 = 1 - mean((d$y[uji] - pr)^2) / mean((d$y[uji] - mean(d$y[uji]))^2),
+               detik = detik)
+  }))
+}
+```
+
+## Satu lipatan, langkah demi langkah
+
+Contoh pada data terkecil, ulangan validasi silang ke-1, lipatan ke-1.
+
+```{r bm-contoh, cache = TRUE}
+ukuran_bm <- sapply(berkas_bm, function(b) { d <- readRDS(b); length(d$y) * ncol(d$x) })
+b_kecil <- berkas_bm[which.min(ukuran_bm)]
+dk <- bm_siapkan_data(b_kecil)
+c(nama = dk$nama, task_id = dk$task_id, n = length(dk$y), p = ncol(dk$x))
+round(head(cbind(dk$x[, 1:min(5, ncol(dk$x))], y = dk$y)), 3)
+lip1 <- bm_satu_lipatan(b_kecil, r = 1, k = 1)
+lip1$rasio_thd_RF <- lip1$MSE / lip1$MSE[lip1$metode == "RF"]
+tabel(lip1[, c("metode", "MSE", "R2", "rasio_thd_RF", "detik")], digits = 4)
+write.csv(lip1, file.path(TAB_DIR, "benchmark_contoh_satu_lipatan.csv"), row.names = FALSE)
+```
+
+## Benchmark penuh di RStudio Server
+
+875 tugas (35 data × 5 ulangan × 5 lipatan), sekitar 3 jam dengan 20 inti; **tidak dijalankan** saat Knit.
+
+```{r bm-penuh, eval = FALSE}
+DIR_CV <- file.path(HASIL_BM, "cv")
+tugas <- expand.grid(k = seq_len(BM_K), r = seq_len(BM_R), b = berkas_bm, stringsAsFactors = FALSE)
+cl <- parallel::makeCluster(20)
+# setiap worker memuat DRF_DLL dan fungsi di atas, lalu menjalankan bm_satu_lipatan dan menyimpan .rds ke DIR_CV
+```
+
+```
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 nohup Rscript -e 'N_INTI <- 20; source("~/3-DRF/KODE/benchmark_DRF_R_v2.R")' > ~/3-DRF/HASIL/log_benchmark.txt 2>&1 &
+ls ~/3-DRF/HASIL/CTR23_v3/cv | wc -l      # target 875
+```
+
+Seluruh lipatan digabung menjadi `per_lipatan.csv`. Pemeriksaan reproduksibilitas contoh di atas terhadap berkas hasil:
+
+```{r bm-baca}
+H <- read.csv(file.path(HASIL_BM, "per_lipatan.csv"))
+c(data = length(unique(H$task_id)), baris = nrow(H))
+cocok_bm <- merge(lip1[, c("metode", "MSE")], H[H$task_id == dk$task_id & H$r == 1 & H$k == 1, c("metode", "MSE")],
+                  by = "metode", suffixes = c("_laporan", "_berkas"))
+cocok_bm$selisih <- cocok_bm$MSE_laporan - cocok_bm$MSE_berkas
+tabel(cocok_bm, digits = 6)
+```
+
+## Uji t terkoreksi per data
+
+Selisih galat setiap metode terhadap RF atas $J = 25$ evaluasi diuji dengan uji $t$ terkoreksi Nadeau–Bengio, $n_U/n_L = 1/4$.
+
+```{r per-data}
+J <- BM_K * BM_R; rho_nb <- 1 / (BM_K - 1)
+uji_nb <- function(e, f) {
+  s <- e - f
+  if (var(s) == 0) return(NA)
+  2 * pt(-abs(mean(s) / sqrt((1 / J + rho_nb) * var(s))), J - 1)
+}
+per_data <- do.call(rbind, lapply(split(H, H$task_id), function(d) {
+  rf <- d[d$metode == "RF", ]; rf <- rf[order(rf$r, rf$k), ]
+  do.call(rbind, lapply(BM_METODE, function(m) {
+    e <- d[d$metode == m, ]; e <- e[order(e$r, e$k), ]
+    data.frame(nama = d$nama[1], n = d$n[1], p = d$p[1], metode = m, MSE = mean(e$MSE), R2 = mean(e$R2),
+               detik = mean(e$detik), rasio = mean(e$MSE) / mean(rf$MSE),
+               p_nb = if (m == "RF") NA else uji_nb(e$MSE, rf$MSE))
+  }))
+}))
+per_data$status <- with(per_data, ifelse(is.na(p_nb) | p_nb >= 0.05, "seri", ifelse(rasio < 1, "menang", "kalah")))
+write.csv(per_data, file.path(TAB_DIR, "benchmark_per_data.csv"), row.names = FALSE)
+info <- per_data[per_data$metode == "RF", c("nama", "n", "p", "R2")]
+tabel(info[order(info$R2), ], row.names = FALSE)
+```
+
+## Tabel 10. Ringkasan lintas data
+
+```{r tabel10}
+M <- as.matrix(unclass(xtabs(MSE ~ nama + metode, per_data)))[, BM_METODE]
+peringkat <- colMeans(t(apply(M, 1, rank)))
+friedman.test(M)
+waktu <- tapply(per_data$detik, per_data$metode, median)
+lintas <- do.call(rbind, lapply(setdiff(BM_METODE, "RF"), function(m) {
+  d <- per_data[per_data$metode == m, ]
+  data.frame(metode = LAB[m], rataan_geometrik = exp(mean(log(d$rasio))), median = median(d$rasio),
+             menang_seri_kalah = sprintf("%d/%d/%d", sum(d$status == "menang"), sum(d$status == "seri"), sum(d$status == "kalah")),
+             p_wilcoxon = wilcox.test(log(d$rasio), mu = 0, exact = FALSE)$p.value,
+             peringkat = peringkat[[m]], waktu_relatif = waktu[[m]] / waktu[["RF"]])
+}))
+lintas$p_holm <- p.adjust(lintas$p_wilcoxon, "holm")
+tab10 <- lintas[order(lintas$peringkat), c("metode", "rataan_geometrik", "median", "menang_seri_kalah", "p_holm", "peringkat", "waktu_relatif")]
+tabel(tab10, row.names = FALSE)
+c(peringkat_RF = round(peringkat[["RF"]], 2))
+write.csv(tab10, file.path(TAB_DIR, "T10_benchmark_lintas_data.csv"), row.names = FALSE)
+```
+
+## Gambar 4. Rasio per data
+
+```{r gambar4, fig.height = 8}
+urut_data <- info$nama[order(info$R2)]
+ambil_m <- function(m) { d <- per_data[per_data$metode == m, ]; d[match(urut_data, d$nama), ] }
+d10 <- ambil_m("DRF_a010"); dtb <- ambil_m("RF_TB"); det <- ambil_m("ET")
+warna_st <- c(menang = "#1b7837", seri = "grey55", kalah = "#c51b7d")
+gambar4 <- function() {
+  par(mar = c(4, 13, 1, 1))
+  plot(d10$rasio, seq_along(urut_data), log = "x", xlim = range(c(d10$rasio, dtb$rasio, det$rasio)),
+       pch = 19, col = warna_st[d10$status], yaxt = "n", xlab = "Rasio PMSE terhadap RF (skala log)", ylab = "")
+  points(dtb$rasio, seq_along(urut_data), pch = 2, cex = 0.8)
+  points(det$rasio, seq_along(urut_data), pch = 4, cex = 0.8, col = WARNA["ET_p"])
+  axis(2, at = seq_along(urut_data), labels = sprintf("%s (%.2f)", urut_data, sort(info$R2)), las = 1, cex.axis = 0.65)
+  abline(v = 1, lty = 2)
+  legend("bottomright", c("DRF-R tau=0,1: menang", "DRF-R tau=0,1: seri", "DRF-R tau=0,1: kalah", "RF-TB", "ET (m=p)"),
+         pch = c(19, 19, 19, 2, 4), col = c(warna_st, "black", WARNA["ET_p"]), cex = 0.7, bty = "n")
+}
+png(file.path(FIG_DIR, "Gambar4_benchmark.png"), width = 2400, height = 2400, res = 300); gambar4(); invisible(dev.off())
+gambar4()
+```
+
+## Angka lain pada teks
+
+```{r teks-bm}
+kalah <- per_data[per_data$metode == "DRF_a010" & per_data$status == "kalah", c("nama", "rasio")]
+kalah$R2_RF <- info$R2[match(kalah$nama, info$nama)]; kalah
+med <- median(info$R2); c(median_R2_RF = round(med, 3), SNR_padanan = round(med / (1 - med), 2))
+c(data_lebih_1000_kasus_latih = sum(info$n * 0.8 > 1000))
+banding_bm <- function(a, b) t(sapply(split(H, H$task_id), function(d) {
+  e <- d[d$metode == a, ]; e <- e[order(e$r, e$k), ]; f <- d[d$metode == b, ]; f <- f[order(f$r, f$k), ]
+  c(rasio = mean(e$MSE) / mean(f$MSE), p = uji_nb(e$MSE, f$MSE))
+}))
+for (ab in list(c("DRF_a010", "RF_TB"), c("ET", "DRF_a010"))) {
+  b <- banding_bm(ab[1], ab[2])
+  st <- ifelse(is.na(b[, "p"]) | b[, "p"] >= 0.05, "seri", ifelse(b[, "rasio"] < 1, "menang", "kalah"))
+  cat(ab[1], "terhadap", ab[2], ": rataan geometrik", round(exp(mean(log(b[, "rasio"]))), 3), "\n"); print(table(st))
+}
+e <- per_data[per_data$metode == "ET", c("nama", "rasio", "status")]
+rbind(head(e[order(e$rasio), ], 3), head(e[e$status == "kalah", ][order(-e$rasio[e$status == "kalah"]), ], 2))
+```
+
+
+# Ekspor hasil, catatan, dan reproduksibilitas
+
+Seluruh tabel sudah tersimpan sebagai CSV di folder `tabel`, dan gambar 300 dpi di folder `gambar_300dpi`. Potongan berikut menyatukan tabel utama dalam satu workbook Excel, menyimpan catatan hasil, informasi sesi R, sidik MD5 berkas input, dan waktu komputasi.
+
+```{r ekspor}
+tabel_utama <- list(T2a_Tahap1 = tahap1, T2b_Tahap2 = tahap2, T2c_Tahap3 = tahap3, T2d_Pohon = as.data.frame(banding),
+                    T3_Nodesize = as.data.frame(tab3), T4_N_SNR = as.data.frame(tab4), T5_Oracle = as.data.frame(tab5),
+                    T6_Oracle_Fungsi = as.data.frame(tab6), T7_BiasRagam = tab7, T8_SifatPohon = as.data.frame(tab8),
+                    T9_ANOVA = eta, T10_Benchmark = tab10, TA1 = as.data.frame(tA1), TA2 = tA2,
+                    Benchmark_per_data = per_data)
+if (paket_opsional[["openxlsx"]]) {
+  openxlsx::write.xlsx(tabel_utama, file.path(TAB_DIR, "Hasil_Kajian1_DRF-R.xlsx"), rowNames = TRUE, overwrite = TRUE)
+} else message("Paket openxlsx tidak terpasang; workbook dilewati, semua CSV tetap tersimpan.")
+
+writeLines(c("KAJIAN 1 — DOUBLE RANDOM FOREST UNTUK REGRESI (DRF-R)",
+             paste("Dibuat:", format(Sys.time())),
+             paste("Hasil simulasi:", HASIL_SIM), paste("Hasil benchmark:", HASIL_BM),
+             paste("Baris per_ulangan (termasuk ET m=p):", nrow(pu)),
+             paste("Data benchmark:", length(unique(H$task_id))),
+             "Batasan: simulasi memakai p = 10 peubah dengan 2-5 peubah berpengaruh; mtry = 3 kecuali ET dan Tabel A2.",
+             "Batasan: semua metode tanpa tuning (nodesize dibandingkan lewat oracle).",
+             "Batasan: angka benchmark bergantung pada pembagian lipatan dengan benih tetap."),
+           file.path(OUT_DIR, "CATATAN_HASIL_DAN_BATASAN.txt"))
+writeLines(capture.output(sessionInfo()), file.path(OUT_DIR, "sessionInfo_Kajian1.txt"))
+md5 <- tools::md5sum(WAJIB[!dir.exists(WAJIB)])
+write.csv(data.frame(berkas = names(md5), md5 = unname(md5)), file.path(OUT_DIR, "MD5_berkas_input.csv"), row.names = FALSE)
+durasi <- round(as.numeric(difftime(Sys.time(), WAKTU_MULAI, units = "mins")), 1)
+writeLines(paste("Durasi Knit (menit):", durasi), file.path(OUT_DIR, "waktu_komputasi.txt"))
+cat("HASIL TERSIMPAN DI:", OUT_DIR, "\nDurasi:", durasi, "menit\n")
+list.files(OUT_DIR, recursive = TRUE)
+```
+
+**Mengunduh keluaran ke laptop:** panel *Files* → `3-DRF/HASIL/LAPORAN_KAJIAN1` → centang semua → *More* → *Export*. Berkas HTML laporan ini tersimpan di folder yang sama dengan berkas `.Rmd`.
+
+# Panduan interpretasi dan batasan
+
+- **Rasio terhadap RF** di bawah 1 berarti galat lebih kecil daripada RF pada data dan lipatan yang sama. Status signifikan memakai Wilcoxon berpasangan dengan koreksi Holm per metode; rasio tanpa status signifikan tidak ditafsirkan sebagai perbedaan.
+- **Oracle** membandingkan setiap metode pada nodesize terbaiknya; ini menggambarkan kinerja bila nodesize disetel, bukan prosedur yang tersedia dalam praktik.
+- **Bias–ragam** dihitung pada 300 titik tetap; jumlah bias kuadrat dan ragam mendekati MSE titik tetap, bukan galat pada data uji.
+- **Persamaan (5)** bersifat heuristik dan mengasumsikan pemisahan seimbang; porsi tingkat empiris dapat sedikit lebih kecil.
+- **Benchmark**: uji $t$ terkoreksi menentukan status per data; Friedman hanya uji global, dan uji pasca-hoc berbasis peringkat rataan tidak dipakai karena bergantung pada himpunan metode.
+- **Tabel 2 Tahap 1** berasal dari berkas hasil `verifikasi_DRF.R` yang memakai kode asli Han; bagian ini tidak dihitung ulang di dokumen ini.
+
+# Referensi metodologis pilihan
+
+- Breiman, L. (2001). Random forests. *Machine Learning*, 45(1), 5–32.
+- Han, S., Kim, H., & Lee, Y.-S. (2020). Double random forest. *Machine Learning*, 109(8), 1569–1586.
+- Geurts, P., Ernst, D., & Wehenkel, L. (2006). Extremely randomized trees. *Machine Learning*, 63(1), 3–42.
+- Scornet, E. (2017). Tuning parameters in random forests. *ESAIM: Proceedings and Surveys*, 60, 144–162.
+- Nadeau, C., & Bengio, Y. (2003). Inference for the generalization error. *Machine Learning*, 52(3), 239–281.
+- Fischer, S. F., Harutyunyan, L., Feurer, M., & Bischl, B. (2023). OpenML-CTR23 – A curated tabular regression benchmarking suite. *AutoML Conference 2023 (Workshop)*.
+
+Daftar lengkap ada pada naskah.
+
+# Daftar hasil yang perlu ditinjau sebelum publikasi
+
+Setelah Knit selesai, periksa berkas berikut di `HASIL/LAPORAN_KAJIAN1/tabel`:
+
+1. `T2b_verifikasi_tahap2.csv`, `T2c_verifikasi_tahap3.csv`, `T2d_verifikasi_tahap3_pohon.csv`: angka harus sama dengan Tabel 2 naskah.
+2. Bagian **Pemeriksaan reproduksibilitas** (Bagian 5.1 dan 6.4): selisih maksimum harus 0 atau sangat kecil.
+3. `T3_rasio_nodesize.csv` sampai `T10_benchmark_lintas_data.csv`, `TA1_*.csv`, `TA2_*.csv`: angka harus sama dengan tabel naskah.
+4. Gambar 1–4 di `gambar_300dpi`: pola harus sama dengan gambar naskah (gambar naskah dibuat ulang dengan gaya berbeda).

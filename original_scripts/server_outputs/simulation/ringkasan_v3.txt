@@ -1,0 +1,156 @@
+== kajian_DRF_regresi_v3 versi 2026-12-03a ==
+
+Berkas: 5400; baris: 302400
+
+== Rataan rasio MSE_f terhadap RF menurut metode x nodesize ==
+           ns5   ns2  ns5p  ns10
+DRF_a000 0.943 0.978 1.004 1.020
+DRF_a005 0.948 0.949 1.004 1.020
+DRF_a010 0.949 0.935 0.971 1.020
+DRF_a020 0.954 0.931 0.951 0.985
+ET       2.878 3.345 3.026 2.599
+RF_TB    1.039 1.001 0.991 0.987
+
+== Banyak kondisi (dari 54) dengan MSE_f signifikan lebih kecil/lebih besar dari RF (Holm 5%) ==
+, , ns_lab = ns5
+
+          
+           lebih kecil lebih besar tidak berbeda
+  DRF_a000          47           0             7
+  DRF_a005          39           9             6
+  DRF_a010          38          10             6
+  DRF_a020          39          12             3
+  ET                 3          45             6
+  RF_TB             27          21             6
+
+, , ns_lab = ns2
+
+          
+           lebih kecil lebih besar tidak berbeda
+  DRF_a000          26          17            11
+  DRF_a005          38           6            10
+  DRF_a010          45           5             4
+  DRF_a020          47           6             1
+  ET                 1          49             4
+  RF_TB             26          17            11
+
+, , ns_lab = ns5p
+
+          
+           lebih kecil lebih besar tidak berbeda
+  DRF_a000          17          28             9
+  DRF_a005          17          28             9
+  DRF_a010          30          13            11
+  DRF_a020          42           9             3
+  ET                 1          51             2
+  RF_TB             30          19             5
+
+, , ns_lab = ns10
+
+          
+           lebih kecil lebih besar tidak berbeda
+  DRF_a000          12          31            11
+  DRF_a005          12          31            11
+  DRF_a010          12          31            11
+  DRF_a020          24          19            11
+  ET                 0          54             0
+  RF_TB             28          19             7
+
+
+== DRF-R (ambang 0,1)/RF menurut N x SNR, nodesize 5 kasus ==
+       snr
+N           1     4    10
+  200   0.973 0.924 0.908
+  500   0.968 0.885 0.864
+  1000  0.982 0.881 0.847
+  2000  1.031 0.896 0.848
+  4000  1.098 0.944 0.870
+  10000 1.204 1.027 0.926
+
+== Oracle: rataan rasio nodesize terbaik terhadap RF nodesize terbaik ==
+             1     4    10
+DRF_a000 0.961 0.942 0.928
+DRF_a005 0.971 0.932 0.889
+DRF_a010 0.975 0.927 0.879
+DRF_a020 0.985 0.927 0.872
+ET       1.927 3.005 3.823
+RF_TB    1.095 0.997 0.924
+
+== Nodesize terpilih oracle ==
+          nodesize
+metode     ns10  ns2  ns5 ns5p
+  DRF_a000  125 2153 3030   92
+  DRF_a005  124 2540 2647   89
+  DRF_a010   85 2619 2502  194
+  DRF_a020  125 2541 2412  322
+  ET          1 1799 3600    0
+  RF        231 2263 2749  157
+  RF_TB     320 2277 2312  491
+
+== Bias kuadrat dan ragam (rataan atas fungsi dan N), nodesize 5 kasus ==
+     metode snr   bias2   ragam    MSE0
+1  DRF_a000   1 0.08808 0.04628 0.13390
+2  DRF_a005   1 0.08301 0.05402 0.13649
+3  DRF_a010   1 0.07936 0.05836 0.13713
+4  DRF_a020   1 0.07500 0.06346 0.13782
+5        ET   1 0.16165 0.02978 0.19113
+6        RF   1 0.08833 0.04888 0.13673
+7     RF_TB   1 0.06292 0.08655 0.14861
+8  DRF_a000   4 0.07517 0.01916 0.09414
+9  DRF_a005   4 0.07083 0.02145 0.09206
+10 DRF_a010   4 0.06791 0.02273 0.09041
+11 DRF_a020   4 0.06473 0.02440 0.08889
+12       ET   4 0.15372 0.01329 0.16688
+13       RF   4 0.07823 0.01986 0.09789
+14    RF_TB   4 0.05728 0.03301 0.08996
+15 DRF_a000  10 0.07198 0.01335 0.08520
+16 DRF_a005  10 0.06794 0.01445 0.08225
+17 DRF_a010  10 0.06529 0.01520 0.08034
+18 DRF_a020  10 0.06265 0.01611 0.07861
+19       ET  10 0.15175 0.01001 0.16166
+20       RF  10 0.07592 0.01382 0.08960
+21    RF_TB  10 0.05620 0.02215 0.07812
+
+== Teorema Scornet: kemiringan dan R2 (median) ==
+    metode kemiringan R2 ragam_pohon rho_pohon
+1 DRF_a000      0.996  1       0.225     0.275
+2 DRF_a005      0.996  1       0.235     0.273
+3 DRF_a010      0.999  1       0.237     0.259
+4 DRF_a020      1.000  1       0.239     0.245
+5       ET      1.000  1       0.230     0.433
+6       RF      0.996  1       0.304     0.220
+7    RF_TB      0.996  1       0.233     0.267
+
+== Banyak daun dan waktu (rataan), nodesize 5 kasus ==
+         200 500 1000 2000 4000 10000
+DRF_a000  33  82  165  329  659  1649
+DRF_a005  33  85  173  348  698  1749
+DRF_a010  34  86  173  348  698  1749
+DRF_a020  34  86  174  348  698  1750
+ET        33  83  166  332  664  1660
+RF        34  84  168  337  675  1691
+RF_TB     34  87  174  349  698  1750
+          200  500 1000 2000 4000 10000
+DRF_a000 0.04 0.12 0.29 0.83 1.89  7.05
+DRF_a005 0.03 0.11 0.28 0.80 1.87  6.87
+DRF_a010 0.03 0.11 0.28 0.79 1.84  6.84
+DRF_a020 0.03 0.11 0.28 0.80 1.83  6.85
+ET       0.04 0.08 0.14 0.31 0.62  1.62
+RF       0.03 0.11 0.26 0.72 1.67  5.96
+RF_TB    0.03 0.11 0.27 0.74 1.70  5.93
+
+== ANOVA log rasio DRF-R/RF ==
+          sumber    db     JK       F     eta2         p
+       Residuals 21536 66.187      NA 0.366474        NA
+        nodesize     3 24.401 2646.53 0.135106  0.00e+00
+          fungsi     2 20.269 3297.49 0.112226  0.00e+00
+               N     5 17.787 1157.49 0.098484  0.00e+00
+    snr:nodesize     6 16.200  878.50 0.089695  0.00e+00
+             snr     2 14.341 2333.16 0.079406  0.00e+00
+      N:nodesize    15  7.341  159.25 0.040648  0.00e+00
+      fungsi:snr     4  5.474  445.25 0.030307  0.00e+00
+        fungsi:N    10  5.079  165.27 0.028123  0.00e+00
+ fungsi:nodesize     6  3.388  183.74 0.018760 4.69e-229
+           N:snr    10  0.139    4.53 0.000771  1.96e-06
+
+Selesai. Keluaran di /home/g1601231005/3-DRF/HASIL/DRFreg_v3 

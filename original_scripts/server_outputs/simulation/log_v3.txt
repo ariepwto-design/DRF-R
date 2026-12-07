@@ -1,0 +1,146 @@
+nohup: ignoring input
+== kajian_DRF_regresi_v3 versi 2026-12-03a ==
+using C compiler: ‘gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0’
+using Fortran compiler: ‘GNU Fortran (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0’
+gcc -std=gnu2x -I"/usr/share/R/include" -DNDEBUG -DCalloc=R_Calloc -DFree=R_Free -DRealloc=R_Realloc      -fpic  -g -O2 -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -ffile-prefix-map=/build/r-base-wwoKA3/r-base-4.5.1=. -fstack-protector-strong -fstack-clash-protection -Wformat -Werror=format-security -fcf-protection -fdebug-prefix-map=/build/r-base-wwoKA3/r-base-4.5.1=/usr/src/r-base-4.5.1-1.2404.0 -Wdate-time -D_FORTIFY_SOURCE=3  -c classTree.c -o classTree.o
+gcc -std=gnu2x -I"/usr/share/R/include" -DNDEBUG -DCalloc=R_Calloc -DFree=R_Free -DRealloc=R_Realloc      -fpic  -g -O2 -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -ffile-prefix-map=/build/r-base-wwoKA3/r-base-4.5.1=. -fstack-protector-strong -fstack-clash-protection -Wformat -Werror=format-security -fcf-protection -fdebug-prefix-map=/build/r-base-wwoKA3/r-base-4.5.1=/usr/src/r-base-4.5.1-1.2404.0 -Wdate-time -D_FORTIFY_SOURCE=3  -c regrf_drf.c -o regrf_drf.o
+gcc -std=gnu2x -I"/usr/share/R/include" -DNDEBUG -DCalloc=R_Calloc -DFree=R_Free -DRealloc=R_Realloc      -fpic  -g -O2 -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -ffile-prefix-map=/build/r-base-wwoKA3/r-base-4.5.1=. -fstack-protector-strong -fstack-clash-protection -Wformat -Werror=format-security -fcf-protection -fdebug-prefix-map=/build/r-base-wwoKA3/r-base-4.5.1=/usr/src/r-base-4.5.1-1.2404.0 -Wdate-time -D_FORTIFY_SOURCE=3  -c regTree_drf.c -o regTree_drf.o
+gcc -std=gnu2x -I"/usr/share/R/include" -DNDEBUG -DCalloc=R_Calloc -DFree=R_Free -DRealloc=R_Realloc      -fpic  -g -O2 -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -ffile-prefix-map=/build/r-base-wwoKA3/r-base-4.5.1=. -fstack-protector-strong -fstack-clash-protection -Wformat -Werror=format-security -fcf-protection -fdebug-prefix-map=/build/r-base-wwoKA3/r-base-4.5.1=/usr/src/r-base-4.5.1-1.2404.0 -Wdate-time -D_FORTIFY_SOURCE=3  -c rf.c -o rf.o
+gfortran  -fpic  -g -O2 -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -ffile-prefix-map=/build/r-base-wwoKA3/r-base-4.5.1=. -fstack-protector-strong -fstack-clash-protection -fcf-protection -fdebug-prefix-map=/build/r-base-wwoKA3/r-base-4.5.1=/usr/src/r-base-4.5.1-1.2404.0  -c rfsub_drf.f -o rfsub_drf.o
+gcc -std=gnu2x -I"/usr/share/R/include" -DNDEBUG -DCalloc=R_Calloc -DFree=R_Free -DRealloc=R_Realloc      -fpic  -g -O2 -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -ffile-prefix-map=/build/r-base-wwoKA3/r-base-4.5.1=. -fstack-protector-strong -fstack-clash-protection -Wformat -Werror=format-security -fcf-protection -fdebug-prefix-map=/build/r-base-wwoKA3/r-base-4.5.1=/usr/src/r-base-4.5.1-1.2404.0 -Wdate-time -D_FORTIFY_SOURCE=3  -c rfutils.c -o rfutils.o
+gcc -std=gnu2x -shared -L/usr/lib/R/lib -Wl,-Bsymbolic-functions -flto=auto -ffat-lto-objects -Wl,-z,relro -o DRFreg3.so classTree.o regrf_drf.o regTree_drf.o rf.o rfsub_drf.o rfutils.o -lgfortran -lm -lquadmath -L/usr/lib/R/lib -lR
+DRF regresi siap. DLL: /home/g1601231005/3-DRF/DRF3/src/DRFreg3.so
+Uji 1 (ambang 0,1 = DRFreg.so lama): selisih maks 0.00e+00
+Uji 2 (ambang > 1, mtry = p setara RF tanpa bootstrap): selisih maks 1.26e+00
+Uji 3 (ambang 0 mengacak pohon): selisih maks terhadap Uji 2 1.71e+00
+Uji kode v3 lolos.
+Tugas: 5400; belum selesai: 5087
+Uji satu tugas (N = 1.000)...
+d07 r002 selesai 
+     metode nodesize MSE_B200   daun   detik
+1  DRF_a000     ns10  0.08011  20.09 0.14819
+2  DRF_a005     ns10  0.08011  20.09 0.14467
+3  DRF_a010     ns10  0.08011  20.09 0.14363
+4  DRF_a020     ns10  0.07614  20.36 0.13820
+5        ET     ns10  0.10896  19.06 0.07582
+6        RF     ns10  0.07236  20.65 0.13912
+7     RF_TB     ns10  0.08043  20.87 0.13539
+8  DRF_a000      ns2  0.06062  92.62 0.23043
+9  DRF_a005      ns2  0.06119  96.68 0.22288
+10 DRF_a010      ns2  0.06059  98.19 0.22597
+11 DRF_a020      ns2  0.06502  99.10 0.23218
+12       ET      ns2  0.06298  89.94 0.11499
+13       RF      ns2  0.06399  95.59 0.21906
+14    RF_TB      ns2  0.07385  99.11 0.22338
+15 DRF_a000      ns5  0.06090 164.80 0.32872
+16 DRF_a005      ns5  0.06131 173.28 0.27378
+17 DRF_a010      ns5  0.06228 174.22 0.27338
+18 DRF_a020      ns5  0.06458 174.05 0.27464
+19       ET      ns5  0.05771 165.71 0.14520
+20       RF      ns5  0.06215 168.84 0.26545
+21    RF_TB      ns5  0.07783 174.82 0.27121
+22 DRF_a000     ns5p  0.06530  40.30 0.18212
+23 DRF_a005     ns5p  0.06530  40.30 0.17702
+24 DRF_a010     ns5p  0.06341  41.70 0.17626
+25 DRF_a020     ns5p  0.06341  42.20 0.17136
+26       ET     ns5p  0.08362  37.60 0.09464
+27       RF     ns5p  0.06257  41.51 0.17386
+28    RF_TB     ns5p  0.07273  42.62 0.17482
+Menjalankan 5086 tugas dengan 24 inti...
+Selesai dalam 5.6 jam; gagal: 0
+
+Berkas: 5400; baris: 302400
+
+== Rataan rasio MSE_f terhadap RF menurut metode x nodesize ==
+           ns5   ns2  ns5p  ns10
+DRF_a000 0.943 0.978 1.004 1.020
+DRF_a005 0.948 0.949 1.004 1.020
+DRF_a010 0.949 0.935 0.971 1.020
+DRF_a020 0.954 0.931 0.951 0.985
+ET       2.878 3.345 3.026 2.599
+RF_TB    1.039 1.001 0.991 0.987
+
+== Banyak kondisi (dari 54) dengan MSE_f signifikan lebih kecil/lebih besar dari RF (Holm 5%) ==
+, , ns_lab = ns5
+
+          
+           lebih kecil lebih besar tidak berbeda
+  DRF_a000          47           0             7
+  DRF_a005          39           9             6
+  DRF_a010          38          10             6
+  DRF_a020          39          12             3
+  ET                 3          45             6
+  RF_TB             27          21             6
+
+, , ns_lab = ns2
+
+          
+           lebih kecil lebih besar tidak berbeda
+  DRF_a000          26          17            11
+  DRF_a005          38           6            10
+  DRF_a010          45           5             4
+  DRF_a020          47           6             1
+  ET                 1          49             4
+  RF_TB             26          17            11
+
+, , ns_lab = ns5p
+
+          
+           lebih kecil lebih besar tidak berbeda
+  DRF_a000          17          28             9
+  DRF_a005          17          28             9
+  DRF_a010          30          13            11
+  DRF_a020          42           9             3
+  ET                 1          51             2
+  RF_TB             30          19             5
+
+, , ns_lab = ns10
+
+          
+           lebih kecil lebih besar tidak berbeda
+  DRF_a000          12          31            11
+  DRF_a005          12          31            11
+  DRF_a010          12          31            11
+  DRF_a020          24          19            11
+  ET                 0          54             0
+  RF_TB             28          19             7
+
+
+== DRF-R (ambang 0,1)/RF menurut N x SNR, nodesize 5 kasus ==
+       snr
+N           1     4    10
+  200   0.973 0.924 0.908
+  500   0.968 0.885 0.864
+  1000  0.982 0.881 0.847
+  2000  1.031 0.896 0.848
+  4000  1.098 0.944 0.870
+  10000 1.204 1.027 0.926
+
+== Oracle: rataan rasio nodesize terbaik terhadap RF nodesize terbaik ==
+             1     4    10
+DRF_a000 0.961 0.942 0.928
+DRF_a005 0.971 0.932 0.889
+DRF_a010 0.975 0.927 0.879
+DRF_a020 0.985 0.927 0.872
+ET       1.927 3.005 3.823
+RF_TB    1.095 0.997 0.924
+
+== Nodesize terpilih oracle ==
+          nodesize
+metode     ns10  ns2  ns5 ns5p
+  DRF_a000  125 2153 3030   92
+  DRF_a005  124 2540 2647   89
+  DRF_a010   85 2619 2502  194
+  DRF_a020  125 2541 2412  322
+  ET          1 1799 3600    0
+  RF        231 2263 2749  157
+  RF_TB     320 2277 2312  491
+
+== Bias kuadrat dan ragam (rataan atas fungsi dan N), nodesize 5 kasus ==
+Error in Math.data.frame(list(metode = c("DRF_a000", "DRF_a005", "DRF_a010",  : 
+  non-numeric-alike variable(s) in data frame: metode
+Calls: source ... withVisible -> eval -> eval -> print -> Math.data.frame
+In addition: Warning message:
+In uji_v3() :
+  Uji 2: DRF ambang > 1 belum identik dengan RF tanpa bootstrap; laporkan angka ini.
+Execution halted
